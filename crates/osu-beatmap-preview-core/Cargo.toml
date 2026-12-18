@@ -5,6 +5,8 @@ edition.workspace = true
 publish = false
 
 [features]
+default = ["hitsound-assets"]
+hitsound-assets = []
 replay = ["dep:lzma-rs"]
 
 [dependencies]

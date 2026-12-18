@@ -1313,6 +1313,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "osu-beatmap-preview-wasm-lite"
+version = "1.6.2"
+dependencies = [
+ "js-sys",
+ "osu-beatmap-preview-core",
+ "osu-beatmap-preview-renderer",
+ "serde",
+ "serde-wasm-bindgen",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wgpu",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

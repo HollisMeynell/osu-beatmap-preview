@@ -1,0 +1,23 @@
+[package]
+name = "osu-beatmap-preview-wasm-lite"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+osu-beatmap-preview-core = { path = "../osu-beatmap-preview-core", default-features = false }
+osu-beatmap-preview-renderer = { path = "../osu-beatmap-preview-renderer" }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde-wasm-bindgen = "0.6"
+wgpu = { version = "29", features = ["webgpu", "webgl"] }
+web-sys = { version = "0.3", features = [
+    "HtmlCanvasElement",
+    "Performance",
+    "Window",
+] }

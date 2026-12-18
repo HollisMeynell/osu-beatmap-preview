@@ -4,6 +4,7 @@ members = [
     "crates/osu-beatmap-preview-renderer",
     "crates/osu-beatmap-preview-cli",
     "crates/osu-beatmap-preview-wasm",
+    "crates/osu-beatmap-preview-wasm-lite",
 ]
 default-members = ["crates/osu-beatmap-preview-cli"]
 resolver = "2"
