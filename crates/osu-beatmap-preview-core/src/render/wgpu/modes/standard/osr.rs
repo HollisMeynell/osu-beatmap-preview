@@ -76,13 +76,15 @@ pub(super) fn render(
     follow: &PreparedFollowPoints,
     replay: &ReplayScene,
     time: i64,
+    skin: Option<&Arc<crate::skin::Skin>>,
 ) -> FrameScene {
     let gameplay = &replay.gameplay;
     let mut scene = FrameSceneBuilder::new(
         context.frame_layout.frame_width as u32,
         context.frame_layout.frame_height as u32,
         time,
-    );
+    )
+    .with_skin(skin);
     replay
         .plan
         .frame(context, &replay.prepared, gameplay, time, &replay.breaks)
@@ -124,18 +126,17 @@ impl crate::render::shared::standard::replay::ReplayDrawTarget for SceneReplayTa
     fn follow_points(&mut self) {
         draw_follow_points(self.scene, self.context, self.follow, self.time);
     }
-    fn circle(&mut self, id: usize, position: (f64, f64), opacity: f64) {
+    fn circle(&mut self, id: usize, position: (f64, f64), state: HeadState) {
         draw_circle_piece(
             self.scene,
             self.context,
             self.digits,
+            id,
             to_frame_point(position.0, position.1, &self.context.frame_layout),
-            self.context.combo_info[id].color,
-            opacity,
-            self.context.combo_info[id].number,
+            state,
         );
     }
-    fn slider(&mut self, id: usize, head_opacity: Option<f64>, tracking: bool) {
+    fn slider(&mut self, id: usize, head: Option<HeadState>, tracking: bool) {
         draw_slider_state(
             self.scene,
             self.context,
@@ -143,12 +144,12 @@ impl crate::render::shared::standard::replay::ReplayDrawTarget for SceneReplayTa
             self.digits,
             id,
             self.time,
-            head_opacity,
+            head,
             tracking,
         );
     }
     fn spinner(&mut self, id: usize, rotation: Option<(f64, f64, f64)>) {
-        crate::render::cpu::modes::standard::spinner::draw_gpu_state(
+        draw_spinner_state(
             self.scene,
             self.context,
             &self.context.hit_objects[id],
@@ -181,7 +182,9 @@ mod tests {
                     true,
                 ),
             ] {
-                let raw = format!("osu file format v14\n[General]\nMode:0\n[Difficulty]\nCircleSize:5\nOverallDifficulty:5\nSliderMultiplier:1.4\n[TimingPoints]\n0,500,4,1,0,100,1,0\n[HitObjects]\n{object}\n");
+                let raw = format!(
+                    "osu file format v14\n[General]\nMode:0\n[Difficulty]\nCircleSize:5\nOverallDifficulty:5\nSliderMultiplier:1.4\n[TimingPoints]\n0,500,4,1,0,100,1,0\n[HitObjects]\n{object}\n"
+                );
                 let beatmap = crate::parse_beatmap_bytes(raw.as_bytes()).unwrap();
                 let mut document = crate::replay::parse_osr(include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
@@ -207,24 +210,27 @@ mod tests {
                     OutputFormat::Mp4,
                 );
                 let center = to_frame_point(100.0, 100.0, &context.frame_layout);
-                let radius = context.frame_circle_diameter as f32 / 2.0;
-                let source = prepare(
-                    &beatmap,
-                    prepared,
-                    Arc::new(gameplay),
-                    None,
-                    (
-                        context.frame_layout.frame_width as u32,
-                        context.frame_layout.frame_height as u32,
-                    ),
-                )
+                let mut config = crate::config::CoreConfig::default();
+                config.render.standard.mp4.style.HIT_ANIMATIONS = true;
+                let source = crate::config::with_config(Arc::new(config), || {
+                    prepare(
+                        &beatmap,
+                        prepared,
+                        Arc::new(gameplay),
+                        None,
+                        (
+                            context.frame_layout.frame_width as u32,
+                            context.frame_layout.frame_height as u32,
+                        ),
+                    )
+                })
                 .unwrap();
-                // 检查物件的白色外环，HUD、光标和判定粒子不属于 note 主体。
+                // 只检查打击圈的渐变外环，排除滑条球、HUD 与判定粒子。
                 for time in [1000, 1001, 1040, 1080, 1119] {
                     let scene = source.render(time).unwrap();
                     let has_head = scene.commands.iter().any(|command| matches!(command,
-                        DrawCommand::Ring { center: point, radius: r, color, .. }
-                        if *point == [center.0 as f32, center.1 as f32] && *r == radius && color[3] > 0
+                        DrawCommand::GradientRing { center: point, inner_radius, colors, .. }
+                        if *point == [center.0 as f32, center.1 as f32] && *inner_radius > 0.0 && colors[0][3] > 0
                     ));
                     assert_eq!(
                         has_head, visible,

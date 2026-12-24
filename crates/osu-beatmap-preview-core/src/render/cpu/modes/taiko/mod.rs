@@ -6,4 +6,5 @@ pub mod autoplay;
 pub mod constants;
 pub mod notes;
 pub mod png;
+pub(crate) use crate::render::shared::taiko::skin;
 pub mod timing;

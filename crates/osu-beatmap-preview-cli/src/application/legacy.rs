@@ -11,10 +11,12 @@ use osu_beatmap_preview_core::model::mods::ModSettings;
 use osu_beatmap_preview_core::model::{Beatmap, HitObjects};
 use osu_beatmap_preview_core::processing::timeline::{GifRenderOptions, TimeAxis};
 use osu_beatmap_preview_core::processing::validation::TimePoint;
+use osu_beatmap_preview_core::skin::Skin;
 use osu_beatmap_preview_core::support::error::{PreviewError, Result};
 use osu_beatmap_preview_core::support::timeout::RequestDeadline;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) fn generate_preview(request: ValidatedRequest) -> Result<Value> {
@@ -136,6 +138,8 @@ fn generate_preview_inner(
     }
     rec.target_mode = Some(target_mode);
 
+    let is_online = request.source.osu_file.is_none() && acquired.osz_path.is_none();
+    let skin_options = request.skin.clone();
     let mut plan = RenderPlan::build(request, target_mode, convert_used)?;
     let fmt = plan.format.as_str();
     deadline = deadline_for_format(request_started, fmt);
@@ -172,16 +176,49 @@ fn generate_preview_inner(
     let artifact_name = ArtifactName::from_plan(&plan);
     let output_path = output_root.join(artifact_name.as_str());
 
-    // ── 图像缓存检查 ──
-    // 双文件输入时，两份文件都影响产物；媒体包更新后也必须重新渲染。
-    let cached = match acquired.osz_path.as_deref() {
-        Some(path) if path != beatmap_path => cache::output_cache_hit_for_sources(
-            &output_path,
-            &[beatmap_path.as_path(), path],
-            fmt,
+    let mut osz_path = acquired.osz_path.clone();
+    if skin_options.beatmap_override && is_online {
+        if beatmap.beatmap_set_id().is_none() {
+            let set_id = crate::download::resolve_beatmap_set_id(&bid, &deadline)?;
+            beatmap.metadata.insert("BeatmapSetID", set_id.to_string());
+        }
+        let set_id = beatmap.beatmap_set_id().ok_or_else(|| {
+            PreviewError::parse("missing or invalid BeatmapSetID required for --beatmap-skin")
+        })?;
+        let with_video = fmt == "mp4"
+            && crate::media::video_style(super::skin::mode_from_id(target_mode))
+                .enable_background_video;
+        let (path, _) = OszLocation::Download { set_id }.materialize(
+            &bid,
+            &cache_root.join("osz-download-cache"),
             plan.no_cache,
-        ),
-        _ => cache::output_cache_hit(&output_path, &beatmap_path, fmt, target_mode, plan.no_cache),
+            &deadline,
+            with_video,
+        )?;
+        osz_path = Some(path);
+    }
+
+    // ── 图像缓存检查 ──
+    // 双文件或本地皮肤归档输入时, 任一来源更新后都必须重新渲染.
+    let skin_sources = super::skin::cache_sources(&skin_options);
+    let mut cache_sources = vec![beatmap_path.as_path()];
+    if let Some(path) = osz_path.as_deref() {
+        if path != beatmap_path {
+            cache_sources.push(path);
+        }
+    }
+    cache_sources.extend(skin_sources.iter().map(PathBuf::as_path));
+    let no_output_cache = plan.no_cache || super::skin::disables_output_cache(&skin_options);
+    let cached = if cache_sources.len() > 1 {
+        cache::output_cache_hit_for_sources(&output_path, &cache_sources, fmt, no_output_cache)
+    } else {
+        cache::output_cache_hit(
+            &output_path,
+            &beatmap_path,
+            fmt,
+            target_mode,
+            no_output_cache,
+        )
     };
     if let Some(cached_path) = cached {
         deadline.check()?;
@@ -212,7 +249,7 @@ fn generate_preview_inner(
 
     let audio_job = if fmt == "mp4" {
         // 音频、背景与打击音的谱面包来源：本地 .osz 直接读，在线模式按谱面集 ID 取缓存。
-        let osz = match &acquired.osz_path {
+        let osz = match &osz_path {
             Some(path) => OszLocation::Local(path.clone()),
             None => OszLocation::Download {
                 set_id: beatmap.beatmap_set_id().ok_or_else(|| {
@@ -228,13 +265,7 @@ fn generate_preview_inner(
             cache_dir: cache_root.join("osz-download-cache"),
             no_cache: plan.no_cache,
             deadline: deadline.clone(),
-            mode: match target_mode {
-                0 => crate::export::geometry::GameMode::Standard,
-                1 => crate::export::geometry::GameMode::Taiko,
-                2 => crate::export::geometry::GameMode::Catch,
-                3 => crate::export::geometry::GameMode::Mania,
-                _ => unreachable!("target mode was validated above"),
-            },
+            mode: super::skin::mode_from_id(target_mode),
         })?)
     } else {
         None
@@ -250,6 +281,14 @@ fn generate_preview_inner(
             output_path.display()
         ),
     );
+    let skin = super::skin::load_skin_for_request(
+        &skin_options,
+        osz_path.as_deref(),
+        acquired.archive,
+        &beatmap,
+        &plan,
+        false,
+    )?;
     // 原子写入保证失败的渲染不会触碰最终路径，因此已有的有效缓存仍会保留；
     // 临时文件（若存在）由写入器负责清理。
     let preview_path = render_preview_for_mode(
@@ -258,6 +297,7 @@ fn generate_preview_inner(
         &plan,
         &output_path,
         audio_job,
+        skin,
         &deadline,
     )?;
     deadline.check()?;
@@ -370,6 +410,7 @@ struct ModeRenderInput<'a> {
     /// Taiko/Catch/Mania PNG 的区间段（`--time-points` + `--duration-time`）；
     /// 其余输出格式与整谱 PNG 为 `None`。
     png_segment: Option<PngSegment>,
+    skin: Option<&'a Arc<Skin>>,
     deadline: &'a RequestDeadline,
 }
 
@@ -423,6 +464,7 @@ impl ModeRenderer for StandardRenderer {
             input.output_path,
             input.plan.fps,
             input.deadline,
+            input.skin.cloned(),
         )?;
         Ok(input.output_path.to_path_buf())
     }
@@ -445,6 +487,7 @@ impl ModeRenderer for StandardRenderer {
                 }
             },
             input.deadline,
+            input.skin.cloned(),
         )?;
         crate::media::image::save_png(&image, input.output_path, input.deadline)?;
         Ok(input.output_path.to_path_buf())
@@ -469,6 +512,7 @@ impl ModeRenderer for StandardRenderer {
             input.time_axis,
             input.plan.fps,
             input.deadline,
+            input.skin.cloned(),
         )?;
         Ok(input.output_path.to_path_buf())
     }
@@ -493,6 +537,7 @@ impl ModeRenderer for TaikoRenderer {
             input.output_path,
             input.plan.fps,
             input.deadline,
+            input.skin.cloned(),
         )?;
         Ok(input.output_path.to_path_buf())
     }
@@ -505,6 +550,7 @@ impl ModeRenderer for TaikoRenderer {
             input.time_axis,
             input.png_segment,
             input.deadline,
+            input.skin.map(Arc::as_ref),
         )
     }
 
@@ -527,6 +573,7 @@ impl ModeRenderer for TaikoRenderer {
             input.time_axis,
             input.plan.fps,
             input.deadline,
+            input.skin.cloned(),
         )?;
         Ok(input.output_path.to_path_buf())
     }
@@ -551,6 +598,7 @@ impl ModeRenderer for CatchRenderer {
             input.output_path,
             input.plan.fps,
             input.deadline,
+            input.skin.cloned(),
         )?;
         Ok(input.output_path.to_path_buf())
     }
@@ -563,6 +611,7 @@ impl ModeRenderer for CatchRenderer {
             input.time_axis,
             input.png_segment,
             input.deadline,
+            input.skin.map(Arc::as_ref),
         )
     }
 
@@ -585,6 +634,7 @@ impl ModeRenderer for CatchRenderer {
             input.time_axis,
             input.plan.fps,
             input.deadline,
+            input.skin.cloned(),
         )?;
         Ok(input.output_path.to_path_buf())
     }
@@ -609,6 +659,7 @@ impl ModeRenderer for ManiaRenderer {
             input.output_path,
             input.plan.fps,
             input.deadline,
+            input.skin.cloned(),
         )?;
         Ok(input.output_path.to_path_buf())
     }
@@ -621,6 +672,7 @@ impl ModeRenderer for ManiaRenderer {
             input.time_axis,
             input.png_segment,
             input.deadline,
+            input.skin.map(Arc::as_ref),
         )
     }
 
@@ -643,6 +695,7 @@ impl ModeRenderer for ManiaRenderer {
             input.time_axis,
             input.plan.fps,
             input.deadline,
+            input.skin.cloned(),
         )?;
         Ok(input.output_path.to_path_buf())
     }
@@ -731,11 +784,20 @@ fn render_preview_for_mode(
     plan: &RenderPlan,
     output_path: &Path,
     audio_job: Option<AudioSourceJob>,
+    skin: Option<Arc<Skin>>,
     deadline: &RequestDeadline,
 ) -> Result<PathBuf> {
     let core_config = crate::config::core_config();
     osu_beatmap_preview_core::config::with_config(core_config, || {
-        render_preview_for_mode_inner(renderer, beatmap, plan, output_path, audio_job, deadline)
+        render_preview_for_mode_inner(
+            renderer,
+            beatmap,
+            plan,
+            output_path,
+            audio_job,
+            skin,
+            deadline,
+        )
     })
 }
 
@@ -780,6 +842,7 @@ fn render_preview_for_mode_inner(
     plan: &RenderPlan,
     output_path: &Path,
     audio_job: Option<AudioSourceJob>,
+    skin: Option<Arc<Skin>>,
     deadline: &RequestDeadline,
 ) -> Result<PathBuf> {
     deadline.check()?;
@@ -801,6 +864,7 @@ fn render_preview_for_mode_inner(
         time_axis,
         absolute_time_points: absolute_time_points.clone(),
         png_segment,
+        skin: skin.as_ref(),
         deadline,
     };
     if plan.format == OutputFormat::Gif {
@@ -871,33 +935,18 @@ fn initial_deadline(
 
 // ── 谱面来源 ──
 
-/// 已获取的 `.osu` 文本及其来源信息。
-struct AcquiredOsu {
-    /// 谱面文件路径：缓存依赖之一；仅有本地 `.osz` 时即压缩包本身。
-    path: PathBuf,
-    /// `.osu` 文本字节。
-    bytes: Vec<u8>,
-    /// 本地 `.osz`：MP4 的音频、背景与打击音直接从这里取，不再联网。
-    osz_path: Option<PathBuf>,
-}
-
 /// 取得待渲染的 `.osu` 字节：本地来源先校验 ID，否则按 bid 下载。
 fn acquire_osu(
     request: &ValidatedRequest,
     cache_root: &Path,
     deadline: &RequestDeadline,
-) -> Result<AcquiredOsu> {
+) -> Result<source_osu::LocalBeatmap> {
     if request.source.osu_file.is_some() || request.source.osz_file.is_some() {
-        let source = source_osu::load_local_source(
+        return source_osu::load_local_source(
             request.source.osu_file.as_deref(),
             request.source.osz_file.as_deref(),
             &request.source.bid,
-        )?;
-        return Ok(AcquiredOsu {
-            path: source.path,
-            bytes: source.bytes,
-            osz_path: source.osz_path,
-        });
+        );
     }
     let path = crate::download::download_beatmap_file(
         &request.source.bid,
@@ -906,7 +955,8 @@ fn acquire_osu(
         deadline,
     )?;
     let bytes = crate::read_bytes(&path)?;
-    Ok(AcquiredOsu {
+    Ok(source_osu::LocalBeatmap {
+        archive: None,
         path,
         bytes,
         osz_path: None,

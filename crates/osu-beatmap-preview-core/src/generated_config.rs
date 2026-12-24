@@ -13,6 +13,9 @@ pub struct RenderStandardPngStructureConfig {
 #[allow(dead_code, non_snake_case, non_camel_case_types)]
 pub struct RenderStandardPngStyleConfig {
     pub SHOW_CURSOR: bool,
+    pub CURSOR_SCALE: f64,
+    pub HIT_ANIMATIONS: bool,
+    pub HIT_LIGHTING: bool,
     pub MS_PER_IMAGE: i64,
     pub SLIDER_BODY_SUPERSAMPLE: i64,
 }
@@ -39,6 +42,9 @@ pub struct RenderStandardGifStructureConfig {
 #[allow(dead_code, non_snake_case, non_camel_case_types)]
 pub struct RenderStandardGifStyleConfig {
     pub SHOW_CURSOR: bool,
+    pub CURSOR_SCALE: f64,
+    pub HIT_ANIMATIONS: bool,
+    pub HIT_LIGHTING: bool,
     pub DURATION_MS: i64,
     pub FPS: i64,
     pub SLIDER_BODY_SUPERSAMPLE: i64,
@@ -58,6 +64,9 @@ pub struct RenderStandardGifConfig {
 #[allow(dead_code, non_snake_case, non_camel_case_types)]
 pub struct RenderStandardMp4StyleConfig {
     pub SHOW_CURSOR: bool,
+    pub CURSOR_SCALE: f64,
+    pub HIT_ANIMATIONS: bool,
+    pub HIT_LIGHTING: bool,
     pub FPS: i64,
     pub ENABLE_HITSOUND: bool,
     pub ENABLE_BEATMAP_HITSOUND: bool,

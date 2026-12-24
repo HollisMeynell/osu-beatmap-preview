@@ -138,6 +138,18 @@ impl FrameBackend for CpuRasterizer {
                     *thickness as f64,
                     *color,
                 ),
+                DrawCommand::GradientRing {
+                    center,
+                    radius,
+                    inner_radius,
+                    colors,
+                } => target.gradient_ring_aa(
+                    center[0] as f64,
+                    center[1] as f64,
+                    *radius as f64,
+                    *inner_radius as f64,
+                    *colors,
+                ),
                 DrawCommand::Line {
                     from,
                     to,
@@ -177,8 +189,10 @@ impl FrameBackend for CpuRasterizer {
                 DrawCommand::SliderMesh {
                     vertices,
                     thickness,
+                    inner_thickness,
                     border,
                     body,
+                    ..
                 } => {
                     for points in vertices.windows(2) {
                         target.draw_line(
@@ -194,7 +208,7 @@ impl FrameBackend for CpuRasterizer {
                             points[0][1] as f64,
                             points[1][0] as f64,
                             points[1][1] as f64,
-                            (*thickness * 0.72) as f64,
+                            *inner_thickness as f64,
                             *body,
                         );
                     }

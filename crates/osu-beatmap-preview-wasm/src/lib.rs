@@ -20,16 +20,23 @@ mod gpu;
 #[cfg(target_arch = "wasm32")]
 mod resources;
 #[cfg(target_arch = "wasm32")]
+mod skin;
+#[cfg(target_arch = "wasm32")]
 pub use gpu::WebRenderer;
 pub mod osr;
 mod remux;
 pub mod video;
 
 #[cfg(target_arch = "wasm32")]
+use skin::SessionSkins;
+
+#[cfg(target_arch = "wasm32")]
 use osu_beatmap_preview_core::{
     hitsound, parse_beatmap_bytes, BeatmapInfo, ImageData, RealtimeOptions, RealtimeSession,
     ResourceBundle, StoryboardBundle,
 };
+#[cfg(target_arch = "wasm32")]
+use osu_beatmap_preview_skin::SkinTarget;
 
 /// 墙钟读数（毫秒）：时钟推进与音频位置锚定共用。
 #[cfg(target_arch = "wasm32")]
@@ -62,6 +69,7 @@ pub struct WebGpuSession {
     gpu: WebRenderer,
     /// 保留原始谱面，后台媒体包按同一难度绑定，资源更新不替换谱面。
     beatmap_bytes: Vec<u8>,
+    skins: SessionSkins,
     /// `.osz` 里的自带音效条目（条目名 + 字节）；切 Mod 后按新候选名重新匹配装载。
     custom_samples: Vec<(String, Vec<u8>)>,
     /// 是否采用谱面自带音效（`ENABLE_BEATMAP_HITSOUND`）；运行时可切（`setBeatmapHitsound`）。
@@ -87,7 +95,7 @@ impl WebGpuSession {
     /// （音乐、背景、自带音效全部在 WASM 内解出）。
     ///
     /// `options`：`{ bid?, difficulty?, convert?, mods?, width, height, sampleRate?,
-    /// backend?, hitsoundEnabled?, hitsoundVolume?, musicVolume?, beatmapHitsound?, storyboard?, showCursor?, showCatcher?, replayBytes?, osuBytes? }`。
+    /// backend?, hitsoundEnabled?, hitsoundVolume?, musicVolume?, beatmapHitsound?, storyboard?, showCursor?, showCatcher?, skinBytes?, beatmapSkinOverride?, replayBytes?, osuBytes? }`。
     /// `osuBytes` 为可选外部谱面，提供时 `bytes` 必须为包含对应难度的 `.osz`。
     /// 有 `replayBytes` 时按回放 MD5 选谱并拒绝转谱和用户 Mod，输入需为完整谱面包。
     /// 难度选择优先 `difficulty`（压缩包条目名），其次 `bid`（`BeatmapID`），都没有时
@@ -165,6 +173,8 @@ impl WebGpuSession {
             }
         }
         let use_beatmap_samples = option_bool(&options, "beatmapHitsound").unwrap_or(true);
+        let skin_bytes = option_bytes(&options, "skinBytes")?;
+        let beatmap_skin_override = option_bool(&options, "beatmapSkinOverride").unwrap_or(false);
 
         // 背景视频的时间偏移来自 `Video` 事件；视频本体由会话按需解码。
         let video_start_ms = beatmap
@@ -191,6 +201,7 @@ impl WebGpuSession {
         // 开关联动——这里不丢背景资源，关闭故事板后背景照常显示。
         bundle.storyboard =
             build_storyboard(&content, &bytes).map_err(|error| JsValue::from_str(&error))?;
+        let osz_bytes = (!is_plain_osu(&bytes)).then_some(bytes);
         realtime.storyboard_enabled = option_bool(&options, "storyboard").unwrap_or(false);
         // 背景暗化系数同步给会话：故事板精灵的亮度（1 − dim）由此而来，
         // 与背景图/背景视频的预暗化同一系数。
@@ -215,6 +226,8 @@ impl WebGpuSession {
             session.set_music(Some(music));
         }
         load_samples(&mut session, &content.samples, use_beatmap_samples);
+        let mut skins = SessionSkins::new(skin_bytes, osz_bytes, beatmap_skin_override);
+        skins.apply(&mut session)?;
 
         let (width, height) = session.options().render.dimensions();
         let backend = js_sys::Reflect::get(&options, &JsValue::from_str("backend"))
@@ -235,6 +248,7 @@ impl WebGpuSession {
             inner: session,
             gpu,
             beatmap_bytes: content.beatmap,
+            skins,
             custom_samples: content.samples,
             use_beatmap_samples,
             background_source,
@@ -477,6 +491,7 @@ impl WebGpuSession {
     pub fn set_mods(&mut self, mods: JsValue) -> Result<(), JsValue> {
         let values = serde_wasm_bindgen::from_value::<Vec<String>>(mods)
             .map_err(|error| JsValue::from_str(&format!("mod 参数无效：{error}")))?;
+        let prev_skin_key = SkinTarget::new(self.inner.mode(), self.inner.beatmap());
         self.inner.set_mods(values, wall_ms()).map_err(js_error)?;
         let Self {
             inner,
@@ -485,6 +500,9 @@ impl WebGpuSession {
             ..
         } = self;
         load_samples(inner, custom_samples, *use_beatmap_samples);
+        if SkinTarget::new(inner.mode(), inner.beatmap()) != prev_skin_key {
+            self.skins.apply(inner)?;
+        }
         Ok(())
     }
 

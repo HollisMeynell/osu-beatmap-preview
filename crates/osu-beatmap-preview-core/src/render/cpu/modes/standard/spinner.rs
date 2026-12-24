@@ -1,10 +1,13 @@
-//! Argon 转盘的共享几何与 Autoplay 时间轴；任意时间取帧不依赖上一帧状态。
+//! Argon 转盘的图层几何和绘制适配。
 
 use super::context::{to_frame_point, RenderContext};
 use super::slider::draw_ring_aa;
 use crate::model::StandardHitObject;
 use crate::render::canvas::{Img, Rgba};
 use crate::render::scene::{FrameSceneBuilder, SceneRect};
+use crate::render::shared::standard::skin as std_skin;
+pub use crate::render::shared::standard::spinner::autoplay_rotation;
+use crate::render::shared::standard::spinner::{difficulty, state, SpinnerState};
 use crate::render::text::{render_text_sprite, scaled_bitmap_font_height};
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -19,37 +22,27 @@ enum Piece {
 fn out_quint(t: f64) -> f64 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(5)
 }
-fn difficulty(od: f64, low: f64, mid: f64, high: f64) -> f64 {
-    if od <= 5.0 {
-        low + (mid - low) * od / 5.0
-    } else {
-        mid + (high - mid) * (od - 5.0) / 5.0
-    }
-}
-
-/// 游戏 Autoplay 每真实毫秒转动 0.05 rad；倍速只换算时间，不能重复加速旋转。
-pub fn autoplay_rotation(elapsed_ms: f64, rate: f64) -> f64 {
-    elapsed_ms.max(0.0) * 0.05 / rate
-}
-
 fn pieces(
     context: &RenderContext,
     object: &StandardHitObject,
     time: i64,
     replay: Option<(f64, f64, f64)>,
 ) -> Vec<Piece> {
-    let preempt = context.settings.preempt_ms.max(1) as f64;
-    let elapsed = (time - object.start_time) as f64;
-    let duration = (object.end_time - object.start_time).max(1) as f64;
-    let after = (elapsed - duration).max(0.0);
-    let alpha = if elapsed < 0.0 {
-        ((elapsed + preempt) / context.settings.fade_in_ms.max(1.0)).clamp(0.0, 1.0)
-    } else {
-        (1.0 - after / 240.0).clamp(0.0, 1.0)
-    };
-    if alpha <= 0.0 {
+    let Some(SpinnerState {
+        preempt,
+        elapsed,
+        duration,
+        after,
+        alpha,
+        required,
+        rotation,
+        spins,
+        progress,
+        complete,
+    }) = state(context, object, time, replay)
+    else {
         return Vec::new();
-    }
+    };
     let scale = context.frame_layout.output_scale();
     let entry = out_quint((elapsed + preempt / 2.0) / (preempt / 4.0));
     let grow = out_quint(elapsed / (preempt / 2.0));
@@ -59,27 +52,6 @@ fn pieces(
     if radius <= 0.0 {
         return Vec::new();
     }
-    let required =
-        (difficulty(context.spinner_od, 90.0, 150.0, 225.0) / 60000.0 * duration + 0.0001).floor();
-    let rotation = replay.map_or_else(
-        || {
-            if context.spun_out {
-                // SO 以完成所需圈数为目标，并像官方一样去掉音乐倍速。
-                elapsed.clamp(0.0, duration) / context.spinner_rate * 1.01 * required / duration
-                    * TAU
-            } else {
-                autoplay_rotation(elapsed.clamp(0.0, duration), context.spinner_rate)
-            }
-        },
-        |r| r.0,
-    );
-    let spins = replay.map_or(rotation / TAU, |r| r.1);
-    let progress = if required <= 0.0 {
-        1.0
-    } else {
-        (spins / required).clamp(0.0, 1.0)
-    };
-    let complete = progress >= 1.0;
     let rgba = |rgb: [u8; 3], opacity: f64| {
         [
             rgb[0],
@@ -231,6 +203,11 @@ pub(super) fn draw_cpu_state(
     time: i64,
     replay: Option<(f64, f64, f64)>,
 ) {
+    if let Some(skin) = context.custom_skin.as_deref() {
+        if std_skin::draw_spinner_skin(frame, context, skin, object, time, replay) {
+            return;
+        }
+    }
     let (x, y) = to_frame_point(256.0, 192.0, &context.frame_layout);
     let scale = context.frame_layout.output_scale();
     for piece in pieces(context, object, time, replay) {

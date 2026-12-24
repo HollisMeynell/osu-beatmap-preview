@@ -5,6 +5,10 @@ use crate::domain::shared::slider_path::{
     build_path, build_standard_slider_paths, path_position_at, slice_path, SliderPath,
 };
 use crate::render::canvas::Img;
+pub use crate::render::shared::standard::animation::{alpha_to_byte, slider_ball_arrow_angle};
+pub use crate::render::shared::standard::appearance::darken;
+use crate::render::shared::standard::appearance::{ball_gradient, slider_colors, SliderProfile};
+use crate::render::shared::standard::{animation::SliderBall, skin as std_skin};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -99,15 +103,20 @@ pub fn draw_slider_body(
     if points.len() < 2 {
         return;
     }
+    let skin = context
+        .custom_skin
+        .as_deref()
+        .filter(|s| s.uses_legacy_slider());
     let layer = render_slider_body_layer(
         points,
-        context.slider_body_width,
+        context.slider_body_widths(skin.is_some()),
         color,
         alpha_to_byte(alpha),
         traceable,
         frame.w as i64,
         frame.h as i64,
         context.style,
+        skin,
     );
     frame.alpha_composite(&layer.image, layer.offset.0, layer.offset.1);
 }
@@ -136,22 +145,30 @@ pub fn draw_cached_slider_body(
     // 同一个 `RenderContext` 内都不变，因此放进跨线程共享槽：多个 rayon 线程同时
     // 需要同一条滑条时只有一个真正构建，其余复用同一份结果。
     let shared = context.body_layers.get_or_init(index, || {
+        let skin = context
+            .custom_skin
+            .as_deref()
+            .filter(|s| s.uses_legacy_slider());
         render_slider_body_layer(
             &slider_data.frame_path.points,
-            context.slider_body_width,
+            context.slider_body_widths(skin.is_some()),
             color,
             255,
             traceable,
             context.frame_layout.frame_width,
             context.frame_layout.frame_height,
             context.style,
+            skin,
         )
     });
 
     // 共享槽只保存未调 alpha 的基础图层；按 alpha 派生的副本留在本线程缓存。
-    // 不同线程会各自派生一次，但 `scale_alpha` 比重新构建图层便宜一个数量级。
+    let mut image = shared.image.clone();
+    if alpha_key != 255 {
+        apply_alpha_byte(&mut image, alpha_key);
+    }
     let scaled = CachedLayer {
-        image: shared.image.scale_alpha(alpha_key as f64 / 255.0),
+        image,
         offset: shared.offset,
     };
     frame.alpha_composite(&scaled.image, scaled.offset.0, scaled.offset.1);
@@ -163,16 +180,25 @@ pub fn draw_cached_slider_body(
 #[allow(clippy::too_many_arguments)]
 pub fn render_slider_body_layer(
     points: &[(f64, f64)],
-    width: i64,
+    (outer_width, inner_width): (f64, f64),
     color: [u8; 3],
     alpha_byte: u8,
     traceable: bool,
     frame_width: i64,
     frame_height: i64,
     style: crate::render::shared::standard::style::StandardRenderStyle,
+    skin: Option<&crate::skin::Skin>,
 ) -> CachedLayer {
-    let scale = style.slider_supersample;
-    let pad = (width + 4) as f64;
+    let scale = style.slider_supersample.max(1);
+    let (border, body) = slider_colors(skin, color, alpha_byte, traceable);
+    let profile = SliderProfile::new(
+        outer_width as f32,
+        inner_width as f32,
+        border,
+        body,
+        skin.is_some(),
+    );
+    let pad = profile.radius as f64 + 2.0;
     let min_x = points.iter().map(|p| p.0).fold(f64::MAX, f64::min);
     let min_y = points.iter().map(|p| p.1).fold(f64::MAX, f64::min);
     let max_x = points.iter().map(|p| p.0).fold(f64::MIN, f64::max);
@@ -182,8 +208,8 @@ pub fn render_slider_body_layer(
     let right = ((max_x + pad).ceil() as i64).min(frame_width);
     let bottom = ((max_y + pad).ceil() as i64).min(frame_height);
 
-    let layer_w = ((right - left) * scale).max(1) as u32;
-    let layer_h = ((bottom - top) * scale).max(1) as u32;
+    let layer_w = ((right - left).max(1) * scale) as u32;
+    let layer_h = ((bottom - top).max(1) * scale) as u32;
     let mut layer = Img::new(layer_w, layer_h, [0, 0, 0, 0]);
     let scaled_points: Vec<(f64, f64)> = points
         .iter()
@@ -195,69 +221,90 @@ pub fn render_slider_body_layer(
         })
         .collect();
 
-    let inner_width = py_round(
-        width as f64
-            * (1.0 - crate::render::cpu::modes::standard::constants::ARGON_SLIDER_BORDER_PORTION),
-    )
-    .max(1);
-    let body_alpha = py_round(
-        alpha_byte as f64 * crate::render::cpu::modes::standard::constants::ARGON_SLIDER_BODY_ALPHA,
-    )
-    .clamp(0, 255) as u8;
-    // 边框颜色：使用 combo 颜色（与 C# Argon 的 AccentColour 一致）
-    // 轨道内部颜色：使用 Darken(4)（与 C# Argon 的 AccentColour.Darken(4) 一致）
-    // 注意：SliderBorder / SliderTrackOverride 不在当前 skin 配置中，以匹配 Argon 风格
-    let border_color = color;
-    let inner_color = darken(color, 4.0);
-
-    if traceable {
-        // TC：AccentColour=transparent，BorderColour=accent。
-        // 先用 border_color 绘制完整主体，再用背景色擦除中心，
-        // 保留形状和尺寸并得到仅边框的外观。
-        layer.stroke_polyline(
-            &scaled_points,
-            (width * scale) as f64,
-            [
-                border_color[0],
-                border_color[1],
-                border_color[2],
-                body_alpha,
-            ],
-            true,
-        );
-        // 用背景色擦除中心填充（游戏区域为黑色）。
-        let bg = style.background_color;
-        layer.stroke_polyline(
-            &scaled_points,
-            (inner_width * scale) as f64,
-            [bg[0], bg[1], bg[2], 255],
-            true,
-        );
+    let outer_width = outer_width * scale as f64;
+    let inner_width = inner_width * scale as f64;
+    if skin.is_some() {
+        draw_legacy_track(&mut layer, &scaled_points, &profile, scale as f32);
     } else {
-        layer.stroke_polyline(
-            &scaled_points,
-            (width * scale) as f64,
-            [
-                border_color[0],
-                border_color[1],
-                border_color[2],
-                body_alpha,
-            ],
-            true,
-        );
-        layer.stroke_polyline(
-            &scaled_points,
-            (inner_width * scale) as f64,
-            [inner_color[0], inner_color[1], inner_color[2], body_alpha],
-            true,
-        );
+        // 两次写入覆盖同一张图层，轨道内部不会叠加边框的颜色和透明度。
+        layer.stroke_polyline(&scaled_points, outer_width, border, true);
+        layer.stroke_polyline(&scaled_points, inner_width, body, true);
     }
-
-    let resized = layer.resize((right - left).max(1) as u32, (bottom - top).max(1) as u32);
     CachedLayer {
-        image: resized,
+        image: resolve_slider_samples(layer, scale as usize),
         offset: (left, top),
     }
+}
+
+/// 与 GPU 深度测试一致，折角、端帽及自交处只按最近的路径着色一次。
+fn draw_legacy_track(layer: &mut Img, points: &[(f64, f64)], profile: &SliderProfile, scale: f32) {
+    let radius = profile.radius * scale;
+    let radius_sq = radius * radius;
+    let width = layer.w as usize;
+    let mut distances = vec![radius_sq; width * layer.h as usize];
+    for segment in points.windows(2) {
+        let (ax, ay) = (segment[0].0 as f32, segment[0].1 as f32);
+        let (bx, by) = (segment[1].0 as f32, segment[1].1 as f32);
+        let (dx, dy) = (bx - ax, by - ay);
+        let inverse_length_sq = 1.0 / (dx * dx + dy * dy).max(f32::EPSILON);
+        let top = (ay.min(by) - radius).floor() as usize;
+        let bottom = (ay.max(by) + radius).ceil().min(layer.h as f32) as usize;
+        let left = (ax.min(bx) - radius).floor() as usize;
+        let right = (ax.max(bx) + radius).ceil().min(layer.w as f32) as usize;
+        if left >= right {
+            continue;
+        }
+        for y in top..bottom {
+            let py = y as f32 + 0.5 - ay;
+            let row = &mut distances[y * width + left..y * width + right];
+            for (column, nearest) in row.iter_mut().enumerate() {
+                let px = (left + column) as f32 + 0.5 - ax;
+                let t = ((px * dx + py * dy) * inverse_length_sq).clamp(0.0, 1.0);
+                let (x, y) = (px - t * dx, py - t * dy);
+                *nearest = nearest.min(x * x + y * y);
+            }
+        }
+    }
+    for (pixel, distance_sq) in layer.data.chunks_exact_mut(4).zip(distances) {
+        if distance_sq < radius_sq {
+            pixel.copy_from_slice(&profile.sample(distance_sq.sqrt() / radius));
+        }
+    }
+}
+
+/// 在预乘透明度空间合并子样本，避免全透明像素把边缘染黑。
+fn resolve_slider_samples(layer: Img, scale: usize) -> Img {
+    if scale == 1 {
+        return layer;
+    }
+    let stride = layer.w as usize * 4;
+    let samples = (scale * scale) as u32;
+    let mut image = Img::new(layer.w / scale as u32, layer.h / scale as u32, [0; 4]);
+    for (rows, output) in layer
+        .data
+        .chunks_exact(stride * scale)
+        .zip(image.data.chunks_exact_mut(stride / scale))
+    {
+        for (x, pixel) in output.chunks_exact_mut(4).enumerate() {
+            let mut sum = [0u32; 4];
+            for row in rows.chunks_exact(stride) {
+                for sample in row[x * scale * 4..(x + 1) * scale * 4].chunks_exact(4) {
+                    let alpha = sample[3] as u32;
+                    for i in 0..3 {
+                        sum[i] += sample[i] as u32 * alpha;
+                    }
+                    sum[3] += alpha;
+                }
+            }
+            if sum[3] != 0 {
+                for i in 0..3 {
+                    pixel[i] = ((sum[i] + sum[3] / 2) / sum[3]) as u8;
+                }
+                pixel[3] = ((sum[3] + samples / 2) / samples) as u8;
+            }
+        }
+    }
+    image
 }
 
 // ——— 滑条数据 ———
@@ -473,6 +520,17 @@ pub fn draw_slider_ticks(
         if tick_alpha <= 0.0 {
             continue;
         }
+        if let Some(skin) = context.custom_skin.as_deref() {
+            if std_skin::draw_tick_skin(
+                frame,
+                context,
+                skin,
+                tick.center,
+                alpha_to_byte(tick_alpha),
+            ) {
+                continue;
+            }
+        }
         let sprite = &cache.slider_tick_sprites[&sprite_key];
         let sprite_id = color_id(ID_SLIDER_TICK + tick_size as u64, color);
         let image = with_alpha(&mut cache.resized_alpha, sprite, sprite_id, tick_alpha);
@@ -581,31 +639,6 @@ pub fn slider_ball_arrow_geometry(circle_diameter: f64) -> SliderBallArrowGeomet
     }
 }
 
-/// 按 lazer `DrawableSliderBall.UpdateProgress` 的算法取滑条球当前的朝向。
-///
-/// `completion` 是滑条整体进度（0..1，从物件开始时间算起），路径进度必须经
-/// [`super::alpha::slider_path_progress`] 折算，折返段才会自动反向。
-/// 返回箭头应指向的屏幕角度（度，y 轴向下、顺时针为正）；方向向量长度小于
-/// 0.01 时无法可靠求角（急折返或极短滑条），返回 `None` 由调用方跳过绘制。
-pub fn slider_ball_arrow_angle(path: &SliderPath, span_count: i64, completion: f64) -> Option<f64> {
-    if path.points.len() < 2 || !path.total_length.is_finite() || path.total_length <= 0.0 {
-        return None;
-    }
-    let spans = span_count.max(1);
-    // 游戏中取 0.1 个世界像素的采样距离；这里按路径长度归一化，坐标系缩放会约掉。
-    let check = (0.1 / path.total_length).clamp(1e-6, 0.5);
-    let position = |completion: f64| {
-        path_position_at(
-            path,
-            super::alpha::slider_path_progress(spans, completion.clamp(0.0, 1.0)),
-        )
-    };
-    let before = position((1.0 - check).min(completion));
-    let after = position((completion + check).min(1.0));
-    let (dx, dy) = (after.0 - before.0, after.1 - before.1);
-    (dx.hypot(dy) >= 0.01).then(|| dy.atan2(dx).to_degrees())
-}
-
 /// 把滑条球箭头的局部坐标（指向 +X）旋转到帧坐标。
 ///
 /// 屏幕坐标系 y 轴向下，`angle_deg` 为正表示视觉上的顺时针；与 CPU 路径使用的
@@ -673,86 +706,97 @@ pub(super) fn draw_slider_ball_tracking(
     alpha: f64,
     tracking: bool,
 ) {
-    if !(hit_object.start_time <= snapshot_time && snapshot_time <= hit_object.end_time) {
+    let Some(ball_state) = SliderBall::at(
+        hit_object,
+        &slider_data.timing_path,
+        snapshot_time,
+        color,
+        alpha,
+    ) else {
         return;
-    }
-    if alpha <= 0.0 {
-        return;
-    }
-
-    let completion = (snapshot_time - hit_object.start_time) as f64
-        / (hit_object.end_time - hit_object.start_time).max(1) as f64;
-    let progress =
-        super::alpha::slider_path_progress(hit_object.slider_repeats.max(1) as i64, completion);
-    let center = path_position_at(&slider_data.timing_path, progress);
-
+    };
+    let center = ball_state.center;
+    let point = ball_state.point();
+    let elapsed_ms = ball_state.elapsed_ms;
     if tracking {
-        let follow = cache
-            .procedural
-            .entry((ID_FOLLOW, color))
-            .or_insert_with(|| {
-                build_follow_circle(
-                    context.slider_follow_size,
-                    context.frame_circle_diameter,
-                    color,
-                )
-            });
-        let img = with_alpha(
-            &mut cache.resized_alpha,
-            follow,
-            color_id(ID_FOLLOW, color),
-            alpha * 0.7,
-        );
-        let fx = py_round(center.0 - img.w as f64 / 2.0);
-        let fy = py_round(center.1 - img.h as f64 / 2.0);
-        frame.alpha_composite(img, fx, fy);
-    }
-    {
-        let ball = cache
-            .procedural
-            .entry((ID_SLIDER_BALL, color))
-            .or_insert_with(|| {
-                build_slider_ball(
-                    context.slider_ball_size,
-                    context.frame_circle_diameter,
-                    color,
-                )
-            });
-        let img = with_alpha(
-            &mut cache.resized_alpha,
-            ball,
-            color_id(ID_SLIDER_BALL, color),
-            alpha,
-        );
-        let bx = py_round(center.0 - img.w as f64 / 2.0);
-        let by = py_round(center.1 - img.h as f64 / 2.0);
-        frame.alpha_composite(img, bx, by);
-    }
-    {
-        // 方向箭头为白色，与游戏一致：不随 combo 颜色变化，只按角度缓存旋转结果。
-        // 角度取整到 1°，与折返箭头一致地复用精灵。
-        let Some(angle) = slider_ball_arrow_angle(
-            &slider_data.timing_path,
-            hit_object.slider_repeats.max(1) as i64,
-            completion,
-        ) else {
-            return;
-        };
-        let angle_deg = -angle;
-        let angle_key = py_round(angle_deg);
-        let rotated = cache.ball_arrows.entry(angle_key).or_insert_with(|| {
-            build_slider_ball_arrow(context.frame_circle_diameter as f64).rotate_expand(angle_deg)
+        let drew_follow = context.custom_skin.as_deref().is_some_and(|skin| {
+            std_skin::draw_slider_follow_skin(
+                frame,
+                context,
+                skin,
+                point,
+                elapsed_ms,
+                alpha_to_byte(alpha),
+            )
         });
-        let arrow = with_alpha(
-            &mut cache.resized_alpha,
-            rotated,
-            ID_BALL_ARROW + (angle_key + 720) as u64,
-            alpha,
-        );
-        let ox = py_round(center.0 - arrow.w as f64 / 2.0);
-        let oy = py_round(center.1 - arrow.h as f64 / 2.0);
-        frame.alpha_composite(arrow, ox, oy);
+        if !drew_follow {
+            let follow = cache
+                .procedural
+                .entry((ID_FOLLOW, color))
+                .or_insert_with(|| {
+                    build_follow_circle(
+                        context.slider_follow_size,
+                        context.frame_circle_diameter,
+                        color,
+                    )
+                });
+            let img = with_alpha(
+                &mut cache.resized_alpha,
+                follow,
+                color_id(ID_FOLLOW, color),
+                alpha * 0.7,
+            );
+            let fx = py_round(center.0 - img.w as f64 / 2.0);
+            let fy = py_round(center.1 - img.h as f64 / 2.0);
+            frame.alpha_composite(img, fx, fy);
+        }
     }
+    let drew_ball = context
+        .custom_skin
+        .as_deref()
+        .is_some_and(|skin| std_skin::draw_slider_ball_skin(frame, context, skin, &ball_state));
+    if drew_ball {
+        return;
+    }
+    // Argon 的方向箭头只属于程序绘制的滑条球。
+    let ball = cache
+        .procedural
+        .entry((ID_SLIDER_BALL, color))
+        .or_insert_with(|| {
+            build_slider_ball(
+                context.slider_ball_size,
+                context.frame_circle_diameter,
+                color,
+            )
+        });
+    let img = with_alpha(
+        &mut cache.resized_alpha,
+        ball,
+        color_id(ID_SLIDER_BALL, color),
+        alpha,
+    );
+    let bx = py_round(center.0 - img.w as f64 / 2.0);
+    let by = py_round(center.1 - img.h as f64 / 2.0);
+    frame.alpha_composite(img, bx, by);
+    // 方向箭头为白色，与游戏一致：不随 combo 颜色变化，只按角度缓存旋转结果。
+    // 角度取整到 1°，与折返箭头一致地复用精灵。
+    let Some(angle) = ball_state.angle_degrees() else {
+        return;
+    };
+    let angle_deg = -angle;
+    let angle_key = py_round(angle_deg);
+    let rotated = cache.ball_arrows.entry(angle_key).or_insert_with(|| {
+        build_slider_ball_arrow(context.frame_circle_diameter as f64).rotate_expand(angle_deg)
+    });
+    let arrow = with_alpha(
+        &mut cache.resized_alpha,
+        rotated,
+        ID_BALL_ARROW + (angle_key + 720) as u64,
+        alpha,
+    );
+    let ox = py_round(center.0 - arrow.w as f64 / 2.0);
+    let oy = py_round(center.1 - arrow.h as f64 / 2.0);
+    frame.alpha_composite(arrow, ox, oy);
 }
 
 fn build_slider_ball(diameter: i64, circle_diameter: i64, color: [u8; 3]) -> Img {
@@ -763,7 +807,8 @@ fn build_slider_ball(diameter: i64, circle_diameter: i64, color: [u8; 3]) -> Img
         * circle_diameter as f64
         * crate::render::cpu::modes::standard::constants::ARGON_BORDER_RATIO;
     // C# Argon: fill = accentColour -> accentColour.Darken(0.5) 垂直渐变
-    fill_circle_gradient_aa(&mut img, c, c, d as f64 / 2.0, color, darken(color, 0.5));
+    let [top, bottom] = ball_gradient(color);
+    fill_circle_gradient_aa(&mut img, c, c, c, top, bottom);
     draw_ring_aa(&mut img, c, c, d as f64 / 2.0, border, [255, 255, 255, 255]);
     img
 }
@@ -820,6 +865,18 @@ pub fn draw_slider_reverse_arrows(
         );
         if effective_alpha <= 0.0 {
             continue;
+        }
+        if let Some(skin) = context.custom_skin.as_deref() {
+            if std_skin::draw_reverse_arrow_skin(
+                frame,
+                context,
+                skin,
+                center,
+                slider_data.reverse_angles[i],
+                alpha_to_byte(effective_alpha),
+            ) {
+                continue;
+            }
         }
 
         let angle_deg = -slider_data.reverse_angles[i].to_degrees();
@@ -894,22 +951,6 @@ pub fn build_reverse_arrow(circle_diameter: i64, color: [u8; 3]) -> Img {
 
 // ——— 辅助函数 ———
 
-/// 模拟 C# osu-framework 的 Color4.Darken(amount) 函数。
-/// 将 RGB 通道各减去 amount * 255（加法变暗）。
-/// 例如：Darken(0.1) = 每通道减 25.5，Darken(4) = 每通道减 1020（钳制到 0）。
-pub fn darken(color: [u8; 3], amount: f64) -> [u8; 3] {
-    let delta = py_round(amount * 255.0) as i32;
-    [
-        (color[0] as i32 - delta).clamp(0, 255) as u8,
-        (color[1] as i32 - delta).clamp(0, 255) as u8,
-        (color[2] as i32 - delta).clamp(0, 255) as u8,
-    ]
-}
-
-pub fn alpha_to_byte(alpha: f64) -> u8 {
-    py_round(alpha * 255.0).clamp(0, 255) as u8
-}
-
 pub fn apply_alpha_byte(img: &mut Img, alpha_byte: u8) {
     let factor = alpha_byte as f64 / 255.0;
     let mut lut = [0u8; 256];
@@ -959,41 +1000,13 @@ pub fn fill_circle_gradient_aa(
     top: [u8; 3],
     bottom: [u8; 3],
 ) {
-    if r <= 0.0 {
-        return;
-    }
-    let ya = (cy - r - 1.0).floor().max(0.0) as i64;
-    let yb = (cy + r + 1.0).ceil().min(img.h as f64 - 1.0) as i64;
-    let xa = (cx - r - 1.0).floor().max(0.0) as i64;
-    let xb = (cx + r + 1.0).ceil().min(img.w as f64 - 1.0) as i64;
-    // 每次步进 2 像素，在半分辨率采样并写入 2×2 区块。
-    // 在抗锯齿圆上视觉差异可忽略，速度约提升 4 倍。
-    let mut y = ya;
-    while y <= yb {
-        let t = ((y as f64 + 0.5 - (cy - r)) / (2.0 * r)).clamp(0.0, 1.0);
-        let row = [
-            py_round(top[0] as f64 + (bottom[0] as f64 - top[0] as f64) * t).clamp(0, 255) as u8,
-            py_round(top[1] as f64 + (bottom[1] as f64 - top[1] as f64) * t).clamp(0, 255) as u8,
-            py_round(top[2] as f64 + (bottom[2] as f64 - top[2] as f64) * t).clamp(0, 255) as u8,
-        ];
-        let mut x = xa;
-        while x <= xb {
-            let dx = x as f64 + 0.5 - cx;
-            let dy = y as f64 + 0.5 - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let cov = (r - dist + 0.5).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                let a = (255.0 * cov) as u8;
-                let c = [row[0], row[1], row[2], a];
-                img.blend_px(x, y, c);
-                img.blend_px(x + 1, y, c);
-                img.blend_px(x, y + 1, c);
-                img.blend_px(x + 1, y + 1, c);
-            }
-            x += 2;
-        }
-        y += 2;
-    }
+    img.gradient_ring_aa(
+        cx,
+        cy,
+        r,
+        0.0,
+        [top, bottom].map(|[r, g, b]| [r, g, b, 255]),
+    );
 }
 
 pub fn draw_ring_aa(img: &mut Img, cx: f64, cy: f64, outer_r: f64, thickness: f64, color: [u8; 4]) {
@@ -1003,6 +1016,52 @@ pub fn draw_ring_aa(img: &mut Img, cx: f64, cy: f64, outer_r: f64, thickness: f6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argon_ball_uses_vertical_accent_gradient() {
+        let ball = build_slider_ball(100, 116, [240, 150, 60]);
+        assert_eq!(ball.get(50, 24), [220, 138, 55, 255]);
+        assert_eq!(ball.get(50, 74), [180, 113, 45, 255]);
+    }
+
+    #[test]
+    fn legacy_slider_highlight_follows_nearest_segment_and_fades_once() {
+        use crate::render::geometry::OutputFormat;
+        use crate::render::shared::standard::style::StandardRenderStyle;
+        let mut skin = crate::skin::Skin::default();
+        skin.config.colours.slider_track_override = Some([10, 10, 10, 255]);
+        skin.config.colours.slider_border = Some([150, 150, 150, 255]);
+        let mut style = StandardRenderStyle::current(OutputFormat::Mp4);
+        style.slider_supersample = 1;
+        let path = [
+            (64.5, 96.5),
+            (192.5, 96.5),
+            (192.5, 160.5),
+            (128.5, 160.5),
+            (128.5, 32.5),
+        ];
+        let layer = render_slider_body_layer(
+            &path,
+            (118.0, 104.0),
+            [15, 60, 225],
+            128,
+            false,
+            256,
+            224,
+            style,
+            Some(&skin),
+        );
+        let pixel = |x, y| {
+            layer
+                .image
+                .get((x - layer.offset.0) as u32, (y - layer.offset.1) as u32)
+        };
+        assert_eq!(pixel(128i64, 96i64), [75, 75, 75, 90]);
+        assert_eq!(pixel(95, 96), pixel(128, 96));
+        assert_eq!(pixel(64, 70), [42, 42, 42, 90]);
+        assert_eq!(pixel(64, 40), [150, 150, 150, 128]);
+        assert_eq!(pixel(64, 35), [0, 0, 0, 19]);
+    }
 
     #[test]
     fn dense_slider_render_data_is_shared_and_scale_independent() {

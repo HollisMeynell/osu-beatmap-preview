@@ -38,6 +38,7 @@ pub(crate) fn render_standard_video(
     time_axis: TimeAxis,
     fps: Option<u32>,
     deadline: &RequestDeadline,
+    skin: Option<std::sync::Arc<osu_beatmap_preview_core::skin::Skin>>,
 ) -> Result<()> {
     deadline.check()?;
     let hit_objects = standard_objects(beatmap)?;
@@ -56,7 +57,8 @@ pub(crate) fn render_standard_video(
         mods,
         time_axis,
         crate::export::geometry::OutputFormat::Mp4,
-    );
+    )
+    .with_skin(skin);
     let total_ms = end - start;
     let fps = fps.unwrap_or_else(|| crate::config::current().render.standard.mp4.style.FPS as u32);
     let frame_count = ((total_ms as f64 * fps as f64 / (1000.0 * speed)).round() as usize).max(1);
@@ -66,11 +68,7 @@ pub(crate) fn render_standard_video(
     let snapshot_times: Vec<i64> = (0..frame_count)
         .map(|frame_index| frame_time_ms(start, frame_index, speed, fps))
         .collect();
-    let visible_indexes = build_visible_indexes_by_snapshot(
-        &context.hit_objects,
-        &snapshot_times,
-        context.settings.preempt_ms,
-    );
+    let visible_indexes = build_visible_indexes_by_snapshot(&context, &snapshot_times);
     // 视频背景在最终 16:9 画布上统一处理；playfield 只提供透明对象层，
     // 避免同一张图在 playfield 和画布中被分别缩放、裁剪。背景视频同样
     // 垫在画布上，因此只要玩法层之下还有内容要透出（背景素材或故事板的

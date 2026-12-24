@@ -20,6 +20,7 @@ pub(crate) fn render_standard_png(
     time_axis: TimeAxis,
     times_ms: PreviewTimeSelection,
     deadline: &RequestDeadline,
+    skin: Option<std::sync::Arc<osu_beatmap_preview_core::skin::Skin>>,
 ) -> Result<Img> {
     deadline.check()?;
     let hit_objects = standard_objects(beatmap)?;
@@ -30,7 +31,8 @@ pub(crate) fn render_standard_png(
         mods,
         time_axis,
         crate::export::geometry::OutputFormat::Png,
-    );
+    )
+    .with_skin(skin);
     render_grid(
         beatmap,
         &context,
@@ -106,11 +108,7 @@ pub(super) fn render_grid(
                             .MS_PER_IMAGE
             })
             .collect();
-        let visible_groups = build_visible_indexes_by_snapshot(
-            &context.hit_objects,
-            &snapshot_times,
-            context.settings.preempt_ms,
-        );
+        let visible_groups = build_visible_indexes_by_snapshot(context, &snapshot_times);
         let unit_height = context.frame_layout.frame_height
             + standard_png_sizing.INFO_MARGIN_TOP
             + standard_png_sizing.INFO_MARGIN_BOTTOM;

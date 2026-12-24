@@ -14,7 +14,7 @@ use crate::render::canvas::Img;
 use crate::render::cpu::modes::standard::{autoplay, context::*};
 use crate::replay::preparation::standard::PreparedStandard;
 #[cfg(test)]
-use frame::head_alpha;
+use frame::head_state;
 pub(crate) use frame::ReplayDrawTarget;
 pub use frame::ReplayRenderPlan;
 pub(crate) use slider::data as slider_data;
@@ -76,6 +76,11 @@ pub fn draw_overlay(
     visuals: &ReplayVisuals,
     time: i64,
 ) {
+    if let Some(skin) = context.custom_skin.as_ref() {
+        let mut target = overlay::SkinnedImg::new(image, Some(skin), time);
+        draw_overlay_to(&mut target, context, prepared, gameplay, visuals, time);
+        return;
+    }
     draw_overlay_to(image, context, prepared, gameplay, visuals, time);
 }
 

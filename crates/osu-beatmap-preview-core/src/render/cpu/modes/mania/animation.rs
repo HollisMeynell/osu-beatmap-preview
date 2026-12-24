@@ -1,18 +1,27 @@
 //! osu!mania 动画渲染器：网格 GIF 与单画面视频的下落式音符预览。
-//! 移植自 beatmap_preview/mania/gif_renderer.py。
+//! 共享层负责滚动时间轴、舞台布局和皮肤图层。
+
+use std::sync::Arc;
 
 use crate::render::cpu::modes::mania::constants as mania_constants;
 
 use crate::domain::errors::{PreviewError, Result};
-use crate::domain::models::{Beatmap, ManiaHitObject, TimingPoint};
+use crate::domain::models::{Beatmap, ManiaHitObject};
 use crate::domain::mods::ModSettings;
 use crate::domain::parser::round_half_even;
 use crate::domain::shared::time_selection::{GifRenderOptions, TimeAxis};
 use crate::domain::timeout::RequestDeadline;
 use crate::render::canvas::{Img, Rgba};
 use crate::render::cpu::AnimationFrames;
+use crate::render::shared::draw::SkinnedImg;
+
+use crate::render::shared::mania::layout::ManiaResolvedSkin;
+use crate::render::shared::mania::stage::{
+    draw_barlines, draw_stage_background, ScrollPosition, StageFrame,
+};
 use crate::render::text::{draw_text, render_text_sprite, text_size};
-use crate::render::visibility::{Flashlight, FlashlightKind, ManiaHidden, VisibilityTimeline};
+use crate::render::visibility::VisibilityTimeline;
+use crate::skin::Skin;
 
 use super::{
     apply_hold_off_mod, apply_inverse_mod, apply_mirror_mod, build_sv_changes, darken,
@@ -21,106 +30,8 @@ use super::{
 
 use super::hit_flash::HitFlashes;
 use super::skin::load_mania_skin_config;
-
-pub struct AnimationLayout {
-    pub segment_width: i64,
-    pub playfield_height: i64,
-    pub lane_area_width: i64,
-    pub image_width: i64,
-    pub image_height: i64,
-    pub hit_position_y: i64,
-    pub scroll_length: i64,
-    pub note_head_height: i64,
-    pub column_left_offsets: Vec<i64>,
-    pub column_widths: Vec<i64>,
-    pub playfield_left: i64,
-    pub playfield_top: i64,
-    pub left_panel_width: i64,
-    pub note_side_padding: i64,
-    pub sv_info_margin_left: i64,
-    pub sv_label_inset: i64,
-    pub sv_font_size: u32,
-    pub sv_text_color: Rgba,
-    pub render_scale: f64,
-    /// 单帧内的舞台内容框；GIF 拼格在完整帧绘制后进行。
-    /// 视频物件层的帧就是最终画布，底色只填这块区域，物件允许溢出到画布边缘。
-    pub content: crate::render::geometry::PixelRect,
-    pub lane_background: Rgba,
-    pub column_background: Rgba,
-    pub left_panel_background: Rgba,
-    pub judgement_line_color: Rgba,
-}
-
-pub fn mania_visibility_timeline(
-    objects: &[ManiaHitObject],
-    breaks: &[crate::domain::models::BreakPeriod],
-) -> VisibilityTimeline {
-    let mut hit_times = Vec::with_capacity(objects.len() * 2);
-    for object in objects {
-        hit_times.push(object.start_time as f64);
-        if object.is_long_note {
-            hit_times.push(object.end_time as f64);
-        }
-    }
-    VisibilityTimeline::new(hit_times, breaks)
-}
-
-pub fn mania_note_cover(
-    timeline: &VisibilityTimeline,
-    time: i64,
-    layout: &AnimationLayout,
-    fade_in: bool,
-) -> ManiaHidden {
-    let constructor = if fade_in {
-        ManiaHidden::new_fade_in
-    } else {
-        ManiaHidden::new
-    };
-    constructor(
-        timeline,
-        time,
-        layout.playfield_top,
-        layout.playfield_top + layout.hit_position_y,
-        layout.render_scale * 0.5,
-    )
-}
-
-pub fn mania_flashlight(
-    timeline: &VisibilityTimeline,
-    time: i64,
-    layout: &AnimationLayout,
-    left: i64,
-) -> Flashlight {
-    Flashlight {
-        center: [
-            (left + layout.segment_width / 2) as f64,
-            (layout.playfield_top + layout.playfield_height / 2) as f64,
-        ],
-        radius: 50.0
-            * layout.render_scale
-            * 0.5
-            * timeline.flashlight_scale(FlashlightKind::Mania, time),
-        band: true,
-        dim: 0.0,
-    }
-}
-
-/// 将谱面时间映射为连续滚动距离，同时处理 BPM 和 SV 变化。
-pub struct ScrollMap {
-    starts: Vec<f64>,
-    positions: Vec<f64>,
-    multipliers: Vec<f64>,
-}
-
-impl ScrollMap {
-    pub fn position_at(&self, time: f64) -> f64 {
-        let index = self
-            .starts
-            .partition_point(|s| *s <= time)
-            .saturating_sub(1);
-        self.positions[index] + (time - self.starts[index]) * self.multipliers[index]
-    }
-}
+use crate::render::shared::mania::activity::LaneActivity;
+pub use crate::render::shared::mania::{animation::*, scroll::*};
 
 pub fn prepare_mania_gif_frames(
     beatmap: &Beatmap,
@@ -128,6 +39,17 @@ pub fn prepare_mania_gif_frames(
     options: GifRenderOptions,
     fps: Option<u32>,
     deadline: &RequestDeadline,
+) -> Result<AnimationFrames> {
+    prepare_mania_gif_frames_with_skin(beatmap, mods, options, fps, deadline, None)
+}
+
+pub fn prepare_mania_gif_frames_with_skin(
+    beatmap: &Beatmap,
+    mods: Option<&ModSettings>,
+    options: GifRenderOptions,
+    fps: Option<u32>,
+    deadline: &RequestDeadline,
+    skin: Option<Arc<Skin>>,
 ) -> Result<AnimationFrames> {
     deadline.check()?;
     let key_count = resolve_key_count(beatmap)?;
@@ -192,7 +114,31 @@ pub fn prepare_mania_gif_frames(
     };
 
     let skin_config = load_mania_skin_config(key_count, crate::render::geometry::OutputFormat::Gif);
-    let layout = build_layout(&skin_config, crate::render::geometry::OutputFormat::Gif);
+    let resolved_skin = skin.as_deref().map(|ext| {
+        ManiaResolvedSkin::resolve(
+            ext,
+            key_count,
+            &skin_config,
+            crate::render::geometry::OutputFormat::Gif,
+            None,
+            false,
+        )
+    });
+    let (layout, hit_position) = if let Some(resolved) = &resolved_skin {
+        (
+            AnimationLayout {
+                column_left_offsets: resolved.layout.column_left_offsets.clone(),
+                column_widths: resolved.layout.column_widths.clone(),
+                ..resolved.layout
+            },
+            resolved.hit_position,
+        )
+    } else {
+        (
+            build_layout(&skin_config, crate::render::geometry::OutputFormat::Gif),
+            skin_config.hit_position,
+        )
+    };
     let native_mania = is_native_mania(beatmap);
     let hit_flashes = crate::config::current()
         .render
@@ -206,7 +152,7 @@ pub fn prepare_mania_gif_frames(
     // time_range 是 33 速下从判定线到顶部可见的谱面时间跨度。
     let time_range = compute_time_range(
         speed_multiplier,
-        skin_config.hit_position,
+        hit_position,
         crate::config::current().render.mania.gif.style.SCROLL_SPEED,
     );
     let pixels_per_scroll_unit = layout.scroll_length as f64 / time_range;
@@ -275,13 +221,21 @@ pub fn prepare_mania_gif_frames(
     let origins: Vec<_> = (0..segment_timings.len())
         .map(|index| gif_frame_origin(index, &layout, show_time_label))
         .collect();
+    let activity = resolved_skin
+        .is_some()
+        .then(|| LaneActivity::preview(&hit_objects, key_count));
     let static_bg = {
         let mut frame = Img::new(
             layout.image_width as u32,
             layout.image_height as u32,
             mania_constants::gif::style::IMAGE_BACKGROUND,
         );
-        draw_segment_background(&mut frame, layout.playfield_left, &layout);
+        if let (Some(ext), Some(resolved)) = (skin.as_ref(), resolved_skin.as_ref()) {
+            let mut skinned = SkinnedImg::new(&mut frame, Some(ext), 0);
+            draw_stage_background(&mut skinned, ext, resolved);
+        } else {
+            draw_segment_background(&mut frame, layout.playfield_left, &layout);
+        }
         frame
     };
 
@@ -318,6 +272,38 @@ pub fn prepare_mania_gif_frames(
         })
         .collect();
 
+    let note_cover_rect = crate::render::geometry::PixelRect {
+        x: layout.playfield_left,
+        y: layout.playfield_top,
+        width: layout.segment_width,
+        height: layout.playfield_height,
+    };
+    let frame_renderer = ManiaFrameRenderer {
+        layout,
+        barlines: resolved_skin
+            .as_ref()
+            .map_or_else(Vec::new, |_| scroll_map.barlines(beatmap, &hit_objects)),
+        hit_objects,
+        palette,
+        hold_colors,
+        scroll_map,
+        pixels_per_scroll_unit,
+        pos_start,
+        pos_end,
+        max_hold_position,
+        sv_sprites,
+        hit_flashes,
+        visibility,
+        hidden,
+        fade_in,
+        flashlight,
+        static_bg,
+        skin,
+        resolved_skin,
+        activity,
+        note_cover_rect,
+    };
+
     // 每格独立绘制完整帧，遮罩和叠加层不会跨格；后续回放可复用同一拼格入口。
     let render_frame = move |frame_index: usize| -> Img {
         let mut canvas = Img::new(
@@ -326,76 +312,8 @@ pub fn prepare_mania_gif_frames(
             mania_constants::gif::style::IMAGE_BACKGROUND,
         );
         for (segment_index, _) in segment_timings.iter().enumerate() {
-            let mut frame = static_bg.clone();
-            let mut notes = (hidden || fade_in).then(|| Img::new(frame.w, frame.h, [0, 0, 0, 0]));
-            let seg_left = layout.playfield_left;
             let snapshot_time = segment_snapshot_times[segment_index][frame_index];
-            let snapshot_pos = scroll_map.position_at(snapshot_time as f64);
-            draw_gif_sv_indicators_fast(
-                &mut frame,
-                &sv_sprites,
-                seg_left,
-                snapshot_pos,
-                &layout,
-                pixels_per_scroll_unit,
-            );
-            // 二分查找预计算的滚动距离位置，避免扫描全部音符。
-            // 按距离而非谱面时间裁剪，在可变 SV 下仍然正确；
-            // draw_gif_hit_object 内仍执行 y 裁剪以保证像素级精确。
-            let (lo_pos, hi_pos) = visible_pos_window(
-                snapshot_pos,
-                &layout,
-                pixels_per_scroll_unit,
-                max_hold_position,
-            );
-            let start_idx = pos_start.partition_point(|&p| p < lo_pos);
-            for idx in start_idx..hit_objects.len() {
-                if pos_start[idx] > hi_pos {
-                    break;
-                }
-                draw_gif_hit_object(
-                    notes.as_mut().unwrap_or(&mut frame),
-                    &hit_objects[idx],
-                    &palette,
-                    &hold_colors,
-                    seg_left,
-                    pos_start[idx],
-                    pos_end[idx],
-                    snapshot_pos,
-                    &layout,
-                    pixels_per_scroll_unit,
-                );
-            }
-            if let Some(flashes) = &hit_flashes {
-                flashes.draw(&mut frame, snapshot_time, seg_left, &layout);
-            }
-            if let Some(timeline) = &visibility {
-                let rect = crate::render::geometry::PixelRect {
-                    x: seg_left,
-                    y: layout.playfield_top,
-                    width: layout.segment_width,
-                    height: layout.playfield_height,
-                };
-                if let Some(notes) = &mut notes {
-                    mania_note_cover(timeline, snapshot_time, &layout, fade_in).apply(notes, rect);
-                }
-            }
-            if let Some(notes) = notes {
-                frame.alpha_composite(&notes, 0, 0);
-            }
-            if flashlight {
-                if let Some(timeline) = &visibility {
-                    mania_flashlight(timeline, snapshot_time, &layout, seg_left).apply(
-                        &mut frame,
-                        crate::render::geometry::PixelRect {
-                            x: 0,
-                            y: 0,
-                            width: layout.image_width,
-                            height: layout.image_height,
-                        },
-                    );
-                }
-            }
+            let frame = frame_renderer.render_frame(snapshot_time);
             let (x, y) = origins[segment_index];
             canvas.alpha_composite(&frame, x, y);
             if show_time_label {
@@ -417,357 +335,338 @@ pub fn prepare_mania_gif_frames(
     ))
 }
 
-pub fn build_layout(
-    skin_config: &super::skin::ManiaSkinConfig,
-    output_format: crate::render::geometry::OutputFormat,
-) -> AnimationLayout {
-    let render_scale = crate::render::geometry::output_scale(
-        crate::render::geometry::GameMode::Mania,
-        output_format,
-    );
-    let (column_widths, column_left_offsets, lane_area_width) = build_scaled_columns(
-        &skin_config.column_widths,
-        &skin_config.column_line_widths,
-        render_scale,
-    );
-    let left_panel_width = crate::render::geometry::scale_px(
-        crate::render::geometry::scale_px(
-            crate::render::cpu::modes::mania::constants::LEFT_PANEL_WIDTH as f64,
-            0.5,
-        ) as f64,
-        render_scale,
-    );
-    let note_side_padding = crate::render::geometry::scale_px(
-        crate::render::geometry::scale_px(
-            crate::render::cpu::modes::mania::constants::NOTE_SIDE_PADDING as f64,
-            0.5,
-        ) as f64,
-        render_scale,
-    );
-    let segment_width = left_panel_width * 2 + lane_area_width;
-    let playfield_height = crate::render::geometry::scale_px(
-        crate::render::geometry::MANIA_PLAYFIELD_HEIGHT,
-        crate::render::geometry::output_scale(
-            crate::render::geometry::GameMode::Mania,
-            output_format,
-        ),
-    );
-    let logical_hit_position = round_half_even(skin_config.hit_position * 0.5);
-    let hit_position_y = playfield_height
-        - crate::render::geometry::scale_px(logical_hit_position as f64, render_scale);
-    let scroll_length = (hit_position_y
-        - crate::render::geometry::scale_px(
-            crate::render::geometry::scale_px(
-                crate::render::cpu::modes::mania::constants::STAGE_TOP_PADDING as f64,
-                0.5,
-            ) as f64,
-            render_scale,
-        ))
-    .max(1);
-    let average_column_width =
-        column_widths.iter().sum::<i64>() as f64 / column_widths.len() as f64;
-    // PNG 使用 38px 轨道和 15px 音符；GIF 音符高度随皮肤缩放。
-    // 随列宽缩放，避免宽列中的音符显得被压扁。
-    let note_head_height = round_half_even(
-        crate::render::cpu::modes::mania::constants::NOTE_HEAD_HEIGHT as f64 * average_column_width
-            / crate::render::cpu::modes::mania::constants::LANE_WIDTH as f64,
-    )
-    .max(1);
-    let (
-        image_width,
-        image_height,
-        playfield_left,
-        playfield_top,
-        sv_info_margin_left,
-        sv_font_size,
-        sv_text_color,
-        unit_width,
-    ) = if output_format == crate::render::geometry::OutputFormat::Gif {
-        let sizing = mania_constants::gif::sizing();
-        let info_left = if crate::config::current()
+/// GIF 单格与 MP4 单画面共用的逐帧绘制状态，保留各自独立布局与遮罩范围。
+struct ManiaFrameRenderer {
+    layout: AnimationLayout,
+    hit_objects: Vec<ManiaHitObject>,
+    palette: Vec<Rgba>,
+    hold_colors: Vec<Rgba>,
+    scroll_map: ScrollMap,
+    barlines: Vec<f64>,
+    pixels_per_scroll_unit: f64,
+    pos_start: Vec<f64>,
+    pos_end: Vec<f64>,
+    max_hold_position: f64,
+    sv_sprites: Vec<(f64, Img)>,
+    hit_flashes: Option<HitFlashes>,
+    visibility: Option<VisibilityTimeline>,
+    hidden: bool,
+    fade_in: bool,
+    flashlight: bool,
+    static_bg: Img,
+    skin: Option<Arc<Skin>>,
+    resolved_skin: Option<ManiaResolvedSkin>,
+    activity: Option<LaneActivity>,
+    note_cover_rect: crate::render::geometry::PixelRect,
+}
+
+impl ManiaFrameRenderer {
+    fn render_frame(&self, snapshot_time: i64) -> Img {
+        let mut frame = self.static_bg.clone();
+        let seg_left = self.layout.playfield_left;
+        let snapshot_pos = self.scroll_map.position_at(snapshot_time as f64);
+        if let (Some(ext), Some(resolved)) = (self.skin.as_ref(), self.resolved_skin.as_ref()) {
+            let t = snapshot_time as f64;
+            for (sv_pos, sprite) in &self.sv_sprites {
+                let y = resolved.y_at(*sv_pos, snapshot_pos, self.pixels_per_scroll_unit);
+                if (self.layout.playfield_top
+                    ..=self.layout.playfield_top + self.layout.playfield_height)
+                    .contains(&y)
+                {
+                    frame.alpha_composite(
+                        sprite,
+                        (seg_left - self.layout.sv_info_margin_left + self.layout.sv_label_inset)
+                            .max(0),
+                        y - i64::from(sprite.h) / 2,
+                    );
+                }
+            }
+            let note_cover = (self.hidden || self.fade_in)
+                .then(|| {
+                    self.visibility
+                        .as_ref()
+                        .map(|tl| mania_note_cover(tl, snapshot_time, &self.layout, self.fade_in))
+                })
+                .flatten();
+            let mut skinned = SkinnedImg::new(&mut frame, Some(ext), snapshot_time);
+            draw_barlines(
+                &mut skinned,
+                resolved,
+                &self.barlines,
+                snapshot_pos,
+                self.pixels_per_scroll_unit,
+            );
+            let drawn_lighting = StageFrame {
+                skin: ext,
+                resolved,
+                palette: &self.palette,
+                time_ms: t,
+                hidden: note_cover.as_ref(),
+                activity: self.activity.as_ref(),
+            }
+            .preview(
+                &mut skinned,
+                &self.hit_objects,
+                &self.pos_start,
+                &self.pos_end,
+                &self.hold_colors,
+                ScrollPosition {
+                    position: snapshot_pos,
+                    pixels_per_unit: self.pixels_per_scroll_unit,
+                    max_hold: self.max_hold_position,
+                },
+            );
+            if !drawn_lighting {
+                if let Some(flashes) = &self.hit_flashes {
+                    flashes.draw(skinned.image, snapshot_time, seg_left, &self.layout);
+                }
+            }
+            if self.flashlight {
+                if let Some(timeline) = &self.visibility {
+                    mania_flashlight(timeline, snapshot_time, &self.layout, seg_left).apply(
+                        skinned.image,
+                        crate::render::geometry::PixelRect {
+                            x: 0,
+                            y: 0,
+                            width: self.layout.image_width,
+                            height: self.layout.image_height,
+                        },
+                    );
+                }
+            }
+        } else {
+            let mut notes =
+                (self.hidden || self.fade_in).then(|| Img::new(frame.w, frame.h, [0, 0, 0, 0]));
+            draw_gif_sv_indicators_fast(
+                &mut frame,
+                &self.sv_sprites,
+                seg_left,
+                snapshot_pos,
+                &self.layout,
+                self.pixels_per_scroll_unit,
+            );
+            let (lo_pos, hi_pos) = visible_pos_window(
+                snapshot_pos,
+                &self.layout,
+                self.pixels_per_scroll_unit,
+                self.max_hold_position,
+            );
+            let start_idx = self.pos_start.partition_point(|&p| p < lo_pos);
+            for idx in start_idx..self.hit_objects.len() {
+                if self.pos_start[idx] > hi_pos {
+                    break;
+                }
+                draw_gif_hit_object(
+                    notes.as_mut().unwrap_or(&mut frame),
+                    &self.hit_objects[idx],
+                    &self.palette,
+                    &self.hold_colors,
+                    seg_left,
+                    self.pos_start[idx],
+                    self.pos_end[idx],
+                    snapshot_pos,
+                    &self.layout,
+                    self.pixels_per_scroll_unit,
+                );
+            }
+            if let Some(flashes) = &self.hit_flashes {
+                flashes.draw(&mut frame, snapshot_time, seg_left, &self.layout);
+            }
+            if let Some(timeline) = &self.visibility {
+                if let Some(mut notes) = notes {
+                    mania_note_cover(timeline, snapshot_time, &self.layout, self.fade_in)
+                        .apply(&mut notes, self.note_cover_rect);
+                    frame.alpha_composite(&notes, 0, 0);
+                }
+                if self.flashlight {
+                    mania_flashlight(timeline, snapshot_time, &self.layout, seg_left).apply(
+                        &mut frame,
+                        crate::render::geometry::PixelRect {
+                            x: 0,
+                            y: 0,
+                            width: self.layout.image_width,
+                            height: self.layout.image_height,
+                        },
+                    );
+                }
+            }
+        }
+        frame
+    }
+}
+
+/// Mania 单画面 MP4 皮肤/无皮肤共用逐帧渲染器，供 CLI 视频导出直接按时间戳渲染单帧。
+pub struct ManiaVideoFrameRenderer(ManiaFrameRenderer);
+
+impl ManiaVideoFrameRenderer {
+    pub fn new(
+        beatmap: &Beatmap,
+        mods: Option<&ModSettings>,
+        skin: Option<Arc<Skin>>,
+        needs_playfield_base: bool,
+    ) -> Result<Self> {
+        let key_count = resolve_key_count(beatmap)?;
+        let palette = super::lane_palette(key_count);
+        let original_objects = mania_objects(beatmap);
+        let mut hit_objects = original_objects.clone();
+        if mods.is_some_and(|m| m.inverse) {
+            hit_objects = apply_inverse_mod(&hit_objects, &beatmap.timing_points);
+        }
+        if mods.is_some_and(|m| m.hold_off) {
+            hit_objects = apply_hold_off_mod(&hit_objects);
+        }
+        if mods.is_some_and(|m| m.mirror) {
+            apply_mirror_mod(&mut hit_objects, key_count);
+        }
+        if hit_objects.is_empty() {
+            return Err(PreviewError::render("mania beatmap has no hit objects"));
+        }
+        let cs_mode = mods.is_some_and(|m| m.cs_override);
+        let hidden = mods.is_some_and(|m| m.hidden);
+        let fade_in = mods.is_some_and(|m| m.fade_in);
+        let flashlight = mods.is_some_and(|m| m.flashlight);
+        let visibility = (hidden || fade_in || flashlight)
+            .then(|| mania_visibility_timeline(&hit_objects, &beatmap.break_periods));
+        let speed = mods.map_or(1.0, |m| m.speed_multiplier);
+        let format = crate::render::geometry::OutputFormat::Mp4;
+        let skin_config = load_mania_skin_config(key_count, format);
+        let resolved_skin = skin.as_deref().map(|ext| {
+            ManiaResolvedSkin::resolve(ext, key_count, &skin_config, format, None, false)
+        });
+        let (layout, hit_position) = if let Some(resolved) = &resolved_skin {
+            (
+                AnimationLayout {
+                    column_left_offsets: resolved.layout.column_left_offsets.clone(),
+                    column_widths: resolved.layout.column_widths.clone(),
+                    ..resolved.layout
+                },
+                resolved.hit_position,
+            )
+        } else {
+            (
+                build_video_layout(&skin_config, format),
+                skin_config.hit_position,
+            )
+        };
+        let hit_flashes = crate::config::current()
             .render
             .mania
-            .gif
+            .mp4
             .style
-            .SHOW_SV_LABEL
+            .SHOW_HIT_FLASH
+            .then(|| HitFlashes::new(&hit_objects, &palette, &layout));
+        let native_mania = is_native_mania(beatmap);
+        let scroll_map = build_scroll_map(beatmap, &original_objects, cs_mode, native_mania);
+        let time_range =
+            compute_time_range(speed, hit_position, mania_constants::DEFAULT_SCROLL_SPEED);
+        let pixels_per_scroll_unit = layout.scroll_length as f64 / time_range;
+        let last = original_objects
+            .iter()
+            .map(|h| h.end_time)
+            .max()
+            .unwrap_or(0);
+        let sv_changes = if cs_mode
+            || !native_mania
+            || !crate::config::current()
+                .render
+                .mania
+                .mp4
+                .style
+                .SHOW_SV_LABEL
         {
-            sizing.INFO_MARGIN_LEFT
+            Vec::new()
         } else {
-            0
+            build_sv_changes(&beatmap.timing_points, last + round_half_even(time_range))
         };
-        let unit_width = info_left + segment_width + sizing.INFO_MARGIN_RIGHT;
-        let (frame_width, frame_height) =
-            crate::render::geometry::preview_frame_size(crate::render::geometry::output_scale(
-                crate::render::geometry::GameMode::Mania,
-                output_format,
-            ));
-        // 宽键数皮肤保留原始轨道尺寸；完整帧至少容纳舞台，不在绘制后拉伸。
-        let frame_width = frame_width.max(unit_width);
-        (
-            frame_width,
-            frame_height,
-            (frame_width - unit_width) / 2 + info_left,
-            0,
-            info_left,
-            sizing.SV_TEXT_FONT_SIZE,
-            mania_constants::gif::style::SV_TEXT_COLOR,
-            unit_width,
-        )
-    } else {
-        let sizing = mania_constants::mp4::sizing();
-        let unit_width = sizing.INFO_MARGIN_LEFT + segment_width + sizing.INFO_MARGIN_RIGHT;
-        (
-            unit_width,
-            playfield_height,
-            sizing.INFO_MARGIN_LEFT,
-            0,
-            sizing.INFO_MARGIN_LEFT,
-            sizing.SV_TEXT_FONT_SIZE,
-            mania_constants::mp4::style::SV_TEXT_COLOR,
-            unit_width,
-        )
-    };
-    let (lane_background, column_background, left_panel_background, judgement_line_color) =
-        match output_format {
-            crate::render::geometry::OutputFormat::Gif => (
-                mania_constants::gif::style::LANE_BACKGROUND,
-                crate::render::cpu::modes::mania::constants::MANIA_COLUMN_BACKGROUND,
-                mania_constants::gif::style::LEFT_PANEL_BACKGROUND,
-                mania_constants::gif::style::JUDGEMENT_LINE_COLOR,
-            ),
-            crate::render::geometry::OutputFormat::Mp4 => {
-                let config = &crate::config::current().render.mania.mp4;
-                let column_background = with_alpha(
-                    crate::render::cpu::modes::mania::constants::MANIA_COLUMN_BACKGROUND,
-                    config.style.LANE_DARKEN_ALPHA,
-                );
+        let sv_sprites = sv_changes
+            .into_iter()
+            .map(|(time, sv)| {
                 (
-                    column_background,
-                    column_background,
-                    crate::render::cpu::modes::mania::constants::MP4_LEFT_PANEL_BACKGROUND,
-                    crate::render::cpu::modes::mania::constants::MP4_JUDGEMENT_LINE_COLOR,
+                    scroll_map.position_at(time as f64),
+                    render_text_sprite(
+                        &format_sv_label(sv),
+                        layout.sv_font_size,
+                        layout.sv_text_color,
+                    ),
                 )
+            })
+            .collect();
+        let hold_colors: Vec<Rgba> = palette.iter().map(|&c| darken(c, 0.5)).collect();
+        let pos_start: Vec<f64> = hit_objects
+            .iter()
+            .map(|ho| scroll_map.position_at(ho.start_time as f64))
+            .collect();
+        let pos_end: Vec<f64> = hit_objects
+            .iter()
+            .map(|ho| scroll_map.position_at(ho.end_time as f64))
+            .collect();
+        let max_hold_position = pos_start
+            .iter()
+            .zip(&pos_end)
+            .map(|(&start, &end)| (end - start).max(0.0))
+            .fold(0.0_f64, f64::max);
+        let activity = resolved_skin
+            .is_some()
+            .then(|| LaneActivity::preview(&hit_objects, key_count));
+        let static_bg = {
+            let mut bg = Img::new(
+                layout.image_width as u32,
+                layout.image_height as u32,
+                [0, 0, 0, 0],
+            );
+            if needs_playfield_base {
+                let content = layout.content;
+                bg.fill_rect_size(
+                    content.x,
+                    content.y,
+                    content.width,
+                    content.height,
+                    mania_constants::mp4::style::IMAGE_BACKGROUND,
+                );
             }
-            crate::render::geometry::OutputFormat::Png => unreachable!("PNG 不使用动画布局"),
-        };
-    AnimationLayout {
-        segment_width,
-        playfield_height,
-        lane_area_width,
-        image_width,
-        image_height,
-        hit_position_y,
-        scroll_length,
-        note_head_height,
-        column_left_offsets,
-        column_widths,
-        playfield_left,
-        playfield_top,
-        left_panel_width,
-        note_side_padding,
-        sv_info_margin_left,
-        sv_label_inset: crate::render::geometry::scale_px(3.0, render_scale),
-        sv_font_size,
-        sv_text_color,
-        render_scale,
-        content: crate::render::geometry::PixelRect {
-            x: playfield_left - sv_info_margin_left,
-            y: playfield_top,
-            width: unit_width,
-            height: playfield_height,
-        },
-        lane_background,
-        column_background,
-        left_panel_background,
-        judgement_line_color,
-    }
-}
-
-/// MP4 物件层布局：帧尺寸 = 视频画布，单段舞台按 [`video_canvas`] 居中。
-///
-/// 物件层与最终画布同尺寸后，音符只会在视频边界被裁剪，不会再被内容框切掉一半；
-/// 键道宽度、滚动长度与音符尺寸完全沿用内容框布局，因此分辨率与物件大小都不变。
-pub fn build_video_layout(
-    skin_config: &super::skin::ManiaSkinConfig,
-    output_format: crate::render::geometry::OutputFormat,
-) -> AnimationLayout {
-    let layout = build_layout(skin_config, output_format);
-    let content_width = layout.content.width;
-    let content_height = layout.playfield_height;
-    let canvas = crate::render::geometry::video_canvas(crate::render::geometry::PixelRect {
-        x: 0,
-        y: 0,
-        width: content_width,
-        height: content_height,
-    });
-    AnimationLayout {
-        image_width: canvas.width as i64,
-        image_height: canvas.height as i64,
-        playfield_left: layout.playfield_left + canvas.origin_x,
-        playfield_top: layout.playfield_top + canvas.origin_y,
-        content: crate::render::geometry::PixelRect {
-            x: canvas.origin_x,
-            y: canvas.origin_y,
-            width: content_width,
-            height: content_height,
-        },
-        ..layout
-    }
-}
-
-/// 将 0..=1 的配置透明度转换为黑色轨道叠加层的 alpha 字节。
-fn with_alpha(mut colour: Rgba, alpha: f64) -> Rgba {
-    colour[3] = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-    colour
-}
-
-pub fn build_scaled_columns(
-    source_widths: &[i64],
-    source_line_widths: &[i64],
-    output_scale: f64,
-) -> (Vec<i64>, Vec<i64>, i64) {
-    // 皮肤宽度基于 2x 坐标，先固化为 1x 逻辑边界，再应用输出倍率。
-    // 若直接按 0.5 * SCALE 缩放奇数宽度，误差会在每个时间列重复累积。
-    let mut widths = Vec::with_capacity(source_widths.len());
-    let mut offsets = Vec::with_capacity(source_widths.len());
-    let mut cursor = source_line_widths.first().copied().unwrap_or(0).max(0);
-    for (index, &source_width) in source_widths.iter().enumerate() {
-        let logical_left = crate::render::geometry::scale_px(cursor as f64, 0.5);
-        let left = crate::render::geometry::scale_px(logical_left as f64, output_scale);
-        cursor += source_width.max(0);
-        let logical_right = crate::render::geometry::scale_px(cursor as f64, 0.5);
-        let right = crate::render::geometry::scale_px(logical_right as f64, output_scale);
-        offsets.push(left);
-        widths.push((right - left).max(1));
-        if index + 1 < source_line_widths.len() {
-            cursor += source_line_widths[index + 1].max(0);
-        }
-    }
-    let logical_total = crate::render::geometry::scale_px(cursor as f64, 0.5);
-    let total_width = crate::render::geometry::scale_px(logical_total as f64, output_scale).max(1);
-    (widths, offsets, total_width)
-}
-
-/// 对应 DrawableManiaRuleset.updateTimeRange()：根据 HitPosition 调整 33 速基础窗口。
-pub fn compute_time_range(speed_multiplier: f64, hit_position: f64, scroll_speed: f64) -> f64 {
-    let hit_position_scale = (crate::render::cpu::modes::mania::constants::FRAME_HEIGHT as f64
-        - hit_position)
-        / (crate::render::cpu::modes::mania::constants::FRAME_HEIGHT as f64
-            - crate::render::cpu::modes::mania::constants::DEFAULT_HIT_POSITION_FROM_BOTTOM);
-    (crate::render::cpu::modes::mania::constants::BASE_TIME_RANGE_MS / scroll_speed
-        * hit_position_scale
-        * speed_multiplier)
-        .max(1.0)
-}
-
-pub fn build_scroll_map(
-    beatmap: &Beatmap,
-    hit_objects: &[ManiaHitObject],
-    constant: bool,
-    allow_sv: bool,
-) -> ScrollMap {
-    if constant {
-        return ScrollMap {
-            starts: vec![0.0],
-            positions: vec![0.0],
-            multipliers: vec![1.0],
-        };
-    }
-
-    let timing_points = &beatmap.timing_points;
-    let mut starts: Vec<f64> = Vec::new();
-    let mut multipliers: Vec<f64> = Vec::new();
-    let base_beat_length = most_common_beat_length(timing_points, hit_objects);
-    let mut current_beat_length = base_beat_length;
-    let mut current_scroll_speed;
-
-    for point in timing_points {
-        if point.uninherited {
-            current_beat_length = point.beat_length;
-            current_scroll_speed = 1.0;
-        } else if allow_sv && point.beat_length < 0.0 {
-            // 绿线 beat_length 为负；osu! 使用 -100 / beat_length 编码 SV。
-            current_scroll_speed = -100.0 / point.beat_length;
-        } else {
-            continue;
-        }
-        starts.push(point.time);
-        multipliers.push(current_scroll_speed * base_beat_length / current_beat_length);
-    }
-
-    if starts.is_empty() {
-        starts.push(0.0);
-        multipliers.push(1.0);
-    } else if starts[0] > 0.0 {
-        starts.insert(0, 0.0);
-        multipliers.insert(0, multipliers[0]);
-    }
-
-    let mut positions = vec![0.0];
-    for index in 1..starts.len() {
-        positions.push(
-            positions[index - 1] + (starts[index] - starts[index - 1]) * multipliers[index - 1],
-        );
-    }
-    ScrollMap {
-        starts,
-        positions,
-        multipliers,
-    }
-}
-
-fn most_common_beat_length(timing_points: &[TimingPoint], hit_objects: &[ManiaHitObject]) -> f64 {
-    let red_lines: Vec<&TimingPoint> = timing_points
-        .iter()
-        .filter(|p| p.uninherited && p.beat_length > 0.0)
-        .collect();
-    if red_lines.is_empty() {
-        return 500.0;
-    }
-
-    let last_time = if hit_objects.is_empty() {
-        red_lines.last().unwrap().time
-    } else {
-        hit_objects.iter().map(|ho| ho.end_time).max().unwrap() as f64
-    };
-
-    let mut buckets: Vec<(i64, f64)> = Vec::new();
-    for (index, point) in red_lines.iter().enumerate() {
-        let duration = if point.time > last_time {
-            0.0
-        } else {
-            let current_time = if index == 0 { 0.0 } else { point.time };
-            let next_time = if index == red_lines.len() - 1 {
-                last_time
+            if let (Some(ext), Some(resolved)) = (skin.as_ref(), resolved_skin.as_ref()) {
+                let mut skinned = SkinnedImg::new(&mut bg, Some(ext), 0);
+                draw_stage_background(&mut skinned, ext, resolved);
             } else {
-                red_lines[index + 1].time
-            };
-            (next_time - current_time).max(0.0)
+                draw_segment_background(&mut bg, layout.playfield_left, &layout);
+            }
+            bg
         };
-
-        let key = round_half_even(point.beat_length * 1000.0);
-        match buckets.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, total)) => *total += duration,
-            None => buckets.push((key, duration)),
-        }
+        let note_cover_rect = layout.content;
+        Ok(Self(ManiaFrameRenderer {
+            layout,
+            barlines: resolved_skin
+                .as_ref()
+                .map_or_else(Vec::new, |_| scroll_map.barlines(beatmap, &hit_objects)),
+            hit_objects,
+            palette,
+            hold_colors,
+            scroll_map,
+            pixels_per_scroll_unit,
+            pos_start,
+            pos_end,
+            max_hold_position,
+            sv_sprites,
+            hit_flashes,
+            visibility,
+            hidden,
+            fade_in,
+            flashlight,
+            static_bg,
+            skin,
+            resolved_skin,
+            activity,
+            note_cover_rect,
+        }))
     }
 
-    let mut most_common = buckets[0];
-    for &bucket in &buckets[1..] {
-        if bucket.1 > most_common.1 {
-            most_common = bucket;
-        }
+    pub fn layout(&self) -> &AnimationLayout {
+        &self.0.layout
     }
-    let most_common = most_common.0 as f64 / 1000.0;
-    let min_beat_length = red_lines
-        .iter()
-        .map(|p| p.beat_length)
-        .fold(f64::MAX, f64::min);
-    let max_beat_length = red_lines
-        .iter()
-        .map(|p| p.beat_length)
-        .fold(f64::MIN, f64::max);
-    most_common.min(max_beat_length).max(min_beat_length)
+
+    pub fn render_frame(&self, snapshot_time: i64) -> Img {
+        self.0.render_frame(snapshot_time)
+    }
 }
 
 fn gif_unit_size(layout: &AnimationLayout, show_time_label: bool) -> (i64, i64) {
@@ -980,35 +879,6 @@ fn y_at_position(
         - round_half_even(distance * pixels_per_scroll_unit)
 }
 
-/// 滚动距离窗口 `[lo, hi]`，窗口外不可能有可见音符；用它二分查找预计算的
-/// `pos_start` 数组，避免每帧扫描全部音符。
-///
-/// 单位是滚动距离（position_at）而非谱面时间：可变 SV 下时间与位置非线性，基于
-/// 时间的窗口会丢弃屏幕内音符。`lo`/`hi` 覆盖游戏区域并额外留出 `note_head_height`，
-/// 下界再减去 `max_hold_position`（距离空间中最宽的长按主体），保证 `end_time` 仍
-/// 在屏幕内的长按不被截断。`draw_gif_hit_object` 内部仍做 y 裁剪保证像素精度。
-#[inline]
-pub fn visible_pos_window(
-    snapshot_pos: f64,
-    layout: &AnimationLayout,
-    pixels_per_scroll_unit: f64,
-    max_hold_position: f64,
-) -> (f64, f64) {
-    // 最远可见的未来音符头位于 y = playfield_top - note_head_height。
-    // 即判定线上方距离为 hit_position_y + note_head_height。
-    let future_dist =
-        (layout.hit_position_y + layout.note_head_height) as f64 / pixels_per_scroll_unit;
-    // 最远可见的过去音符位于 y = playfield_bottom + note_head_height，
-    // 即 distance = -(playfield_height - hit_position_y + note_head_height)。
-    let past_dist = (layout.playfield_height - layout.hit_position_y + layout.note_head_height)
-        as f64
-        / pixels_per_scroll_unit;
-    (
-        snapshot_pos - past_dist - max_hold_position,
-        snapshot_pos + future_dist,
-    )
-}
-
 /// 预渲染的时间标签精灵图及贴图位置，每段只构建一次。
 struct PreLabel {
     sprite: Img,
@@ -1131,6 +1001,7 @@ fn draw_gif_sv_indicators_fast(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::shared::mania::scroll::tests::variable_sv_map;
 
     /// 多段 GIF 布局下段左边界可以为负（页边距大于段宽）：FL 遮罩必须只作用于
     /// 画布内的像素，光圈带外压暗、带内保持原样，且负原点不能让下标回绕。
@@ -1202,7 +1073,10 @@ mod tests {
         for fade_in in [false, true] {
             let mut covered = notes.clone();
             mania_note_cover(&timeline, 900, &layout, fade_in).apply(&mut covered, layout.content);
-            assert_eq!(covered.get(x, head_y as u32)[3], if fade_in { 255 } else { 0 });
+            assert_eq!(
+                covered.get(x, head_y as u32)[3],
+                if fade_in { 255 } else { 0 }
+            );
             if fade_in {
                 assert!((1..255).contains(&covered.get(x, upper_y as u32)[3]));
             } else {
@@ -1263,14 +1137,6 @@ mod tests {
             column_background: [0, 0, 0, 255],
             left_panel_background: [112, 112, 112, 255],
             judgement_line_color: [238, 238, 238, 255],
-        }
-    }
-
-    fn variable_sv_map() -> ScrollMap {
-        ScrollMap {
-            starts: vec![0.0, 1_000.0, 2_000.0, 4_000.0],
-            positions: vec![0.0, 1_000.0, 1_250.0, 5_250.0],
-            multipliers: vec![1.0, 0.25, 2.0, 0.5],
         }
     }
 
@@ -1385,15 +1251,6 @@ mod tests {
     }
 
     #[test]
-    fn lane_darken_alpha_is_converted_to_black_overlay_alpha() {
-        assert_eq!(with_alpha([0, 0, 0, 255], 0.0), [0, 0, 0, 0]);
-        assert_eq!(with_alpha([0, 0, 0, 255], 0.5), [0, 0, 0, 128]);
-        assert_eq!(with_alpha([0, 0, 0, 255], 1.0), [0, 0, 0, 255]);
-        assert_eq!(with_alpha([0, 0, 0, 255], -1.0), [0, 0, 0, 0]);
-        assert_eq!(with_alpha([0, 0, 0, 255], 2.0), [0, 0, 0, 255]);
-    }
-
-    #[test]
     fn gif_grid_keeps_independent_full_frames_at_each_segment_time() {
         use crate::config::{with_config, CoreConfig};
         use crate::render::geometry::{preview_frame_size, OutputFormat};
@@ -1415,10 +1272,12 @@ mod tests {
             config.render.mania.gif.structure.IMAGES_PER_ROW = columns;
             config.render.mania.gif.style.SHOW_HIT_FLASH = true;
             config.render.mania.mp4.SCALE = 2.0;
-            let mut settings = ModSettings::default();
-            settings.hidden = mods == Some("HD");
-            settings.fade_in = mods == Some("FI");
-            settings.flashlight = mods == Some("FL");
+            let settings = ModSettings {
+                hidden: mods == Some("HD"),
+                fade_in: mods == Some("FI"),
+                flashlight: mods == Some("FL"),
+                ..Default::default()
+            };
             with_config(Arc::new(config.clone()), || {
                 let layout = build_layout(
                     &load_mania_skin_config(4, OutputFormat::Gif),
@@ -1459,8 +1318,9 @@ mod tests {
                 single_config.render.mania.gif.structure.IMAGES_PER_ROW = 1;
                 let (width, height) = gif_unit_size(&layout, true);
                 for (index, time) in times.into_iter().enumerate() {
-                    let single =
-                        with_config(Arc::new(single_config.clone()), || render(vec![time], &settings));
+                    let single = with_config(Arc::new(single_config.clone()), || {
+                        render(vec![time], &settings)
+                    });
                     let (x, y) = gif_frame_origin(index, &layout, true);
                     let (single_x, single_y) = with_config(Arc::new(single_config.clone()), || {
                         gif_frame_origin(0, &layout, true)

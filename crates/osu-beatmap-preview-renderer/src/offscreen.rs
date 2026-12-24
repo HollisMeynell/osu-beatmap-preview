@@ -497,6 +497,8 @@ mod tests {
             DrawCommand::SliderMesh {
                 vertices: Arc::from([[56.0, 50.0], [72.0, 44.0], [86.0, 52.0]]),
                 thickness: 10.0,
+                legacy: false,
+                inner_thickness: 8.0,
                 border: [255, 255, 255, 255],
                 body: [255, 64, 128, 255],
             },
@@ -550,8 +552,10 @@ mod tests {
             commands: vec![DrawCommand::SliderMesh {
                 vertices: Arc::from([[20.0, 20.0], [50.0, 20.0], [50.0, 50.0]]),
                 thickness: 12.0,
+                legacy: false,
+                inner_thickness: 9.6,
                 border: [255, 0, 0, 128],
-                body: [0, 0, 0, 0],
+                body: [0, 80, 160, 128],
             }]
             .into(),
             resources: Arc::new(BTreeMap::new()),
@@ -564,5 +568,94 @@ mod tests {
         assert!((126..=129).contains(&alpha(30, 20)));
         assert!((126..=129).contains(&alpha(50, 20)));
         assert_eq!(alpha(75, 5), 0);
+        assert_eq!(frame.as_bytes()[(20 * 96 + 50) * 4], 0, "边框不应透入轨道");
+    }
+
+    #[test]
+    #[ignore = "需要本机可用的 WGPU 适配器"]
+    fn legacy_slider_and_vertical_gradient_keep_their_own_alpha() {
+        let config = OffscreenConfig {
+            width: 256,
+            height: 128,
+            msaa_samples: 4,
+            target_fps: 30,
+            max_in_flight: 2,
+        };
+        let scene = FrameScene {
+            size: SceneSize {
+                width: 256,
+                height: 128,
+            },
+            absolute_time_ms: 0,
+            commands: vec![
+                DrawCommand::SliderMesh {
+                    vertices: Arc::from([[64.5, 64.5], [128.5, 64.5]]),
+                    thickness: 118.0,
+                    inner_thickness: 104.0,
+                    legacy: true,
+                    border: [150, 150, 150, 128],
+                    body: [10, 10, 10, 90],
+                },
+                DrawCommand::GradientRing {
+                    center: [220.5, 64.5],
+                    radius: 30.0,
+                    inner_radius: 0.0,
+                    colors: [[240, 150, 60, 255], [160, 100, 40, 255]],
+                },
+            ]
+            .into(),
+            resources: Arc::new(BTreeMap::new()),
+        };
+        let mut renderer = pollster::block_on(OffscreenRenderer::new(config)).unwrap();
+        let frame = pollster::block_on(renderer.render(&scene)).unwrap();
+        let check = |x: usize, y: usize, expected: [u8; 4]| {
+            let offset = (y * 256 + x) * 4;
+            let pixel = &frame.as_bytes()[offset..offset + 4];
+            assert!(
+                pixel.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 2),
+                "({x}, {y}): {pixel:?} != {expected:?}"
+            );
+        };
+        // 与 CPU 的真实采样结果对照，分别覆盖中心高光、轨道、边框和半透明阴影。
+        use osu_beatmap_preview_core::render::{
+            cpu::modes::standard::slider::render_slider_body_layer,
+            shared::standard::style::StandardRenderStyle,
+        };
+        let mut skin = osu_beatmap_preview_core::skin::Skin::default();
+        skin.config.colours.slider_track_override = Some([10, 10, 10, 255]);
+        skin.config.colours.slider_border = Some([150, 150, 150, 255]);
+        let cpu = render_slider_body_layer(
+            &[(64.5, 64.5), (128.5, 64.5)],
+            (118., 104.),
+            [15, 60, 225],
+            128,
+            false,
+            256,
+            128,
+            StandardRenderStyle {
+                background_color: [0; 4],
+                slider_supersample: 1,
+                show_cursor: false,
+                cursor_scale: 1.0,
+            },
+            Some(&skin),
+        );
+        for y in [64, 38, 8, 3] {
+            let expected = cpu
+                .image
+                .get((88 - cpu.offset.0) as u32, (y - cpu.offset.1) as u32);
+            check(88, y as usize, expected);
+        }
+        let mut ball = Img::new(64, 128, [0; 4]);
+        ball.gradient_ring_aa(
+            28.5,
+            64.5,
+            30.0,
+            0.0,
+            [[240, 150, 60, 255], [160, 100, 40, 255]],
+        );
+        for y in [49, 79] {
+            check(220, y, ball.get(28, y as u32));
+        }
     }
 }

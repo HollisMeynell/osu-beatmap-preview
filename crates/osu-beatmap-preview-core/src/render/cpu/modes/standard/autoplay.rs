@@ -74,7 +74,7 @@ impl AutoplayCursor {
             frames,
             presses: Vec::new(),
             animations: Vec::new(),
-            sprites: cursor_sprites(context.frame_layout.scale),
+            sprites: cursor_sprites(context.cursor_scale()),
             rate: context.spinner_rate,
         };
         let mut held = false;
@@ -105,7 +105,7 @@ impl AutoplayCursor {
             animations: Vec::new(),
             // 外环缩放量化为 0.01，CPU/WGPU 共用精灵，避免逐帧重采样。
             sprites: if context.show_cursor {
-                cursor_sprites(scale)
+                cursor_sprites(context.cursor_scale())
             } else {
                 Vec::new()
             },
@@ -369,6 +369,89 @@ impl AutoplayCursor {
                 }
                 from_time = to_time;
             }
+        }
+    }
+
+    pub(crate) fn draw<T: crate::render::shared::draw::OverlayCanvas>(
+        &self,
+        target: &mut T,
+        time: f64,
+        scale: f64,
+        position: Option<[f64; 2]>,
+        fallback: impl FnOnce(&mut T, &Arc<Img>, f64, f64),
+    ) {
+        use crate::render::skin::centered;
+
+        if self.sprites.is_empty() {
+            return;
+        }
+        let skin = target.skin().cloned();
+        let rotation = (time * 0.0005) as f32;
+        let trail = skin.as_ref().and_then(|skin| {
+            let sprite = skin.common.cursor_trail.as_ref()?;
+            Some((sprite, &skin.config.general))
+        });
+        self.visit_trail(time as i64, scale, |from, to, width, alpha| {
+            let Some((sprite, general)) = trail else {
+                target.blend_line(
+                    from[0],
+                    from[1],
+                    to[0],
+                    to[1],
+                    width,
+                    [255, 255, 255, alpha],
+                );
+                return;
+            };
+            let factor = if general.cursor_expand {
+                width * 0.5
+            } else {
+                scale
+            } as f32;
+            let mid = [
+                (from[0] + to[0]) as f32 * 0.5,
+                (from[1] + to[1]) as f32 * 0.5,
+            ];
+            let mut spec = centered(mid, sprite.logical_size().map(|v| v * factor));
+            if general.cursor_trail_rotate {
+                spec.rotation = rotation;
+            }
+            spec.color[3] = alpha;
+            spec.additive = true;
+            target.skin_sprite(sprite, spec);
+        });
+
+        let Some([x, y]) = position else {
+            return;
+        };
+        let Some(skin) = skin.filter(|skin| skin.common.cursor.is_some()) else {
+            if let Some(sprite) = self.sprite_at(time as i64) {
+                fallback(target, sprite, x, y);
+            }
+            return;
+        };
+        let general = &skin.config.general;
+        let position = [x as f32, y as f32];
+        for (sprite, middle) in [
+            (&skin.common.cursor, false),
+            (&skin.common.cursor_middle, true),
+        ] {
+            let Some(sprite) = sprite else {
+                continue;
+            };
+            let factor = if !middle && general.cursor_expand {
+                scale * self.expansion_at(time)
+            } else {
+                scale
+            } as f32;
+            let mut spec = centered(position, sprite.logical_size().map(|v| v * factor));
+            if !general.cursor_centre {
+                spec.origin = [0.0; 2];
+            }
+            if !middle && general.cursor_rotate {
+                spec.rotation = rotation;
+            }
+            target.skin_sprite(sprite, spec);
         }
     }
 

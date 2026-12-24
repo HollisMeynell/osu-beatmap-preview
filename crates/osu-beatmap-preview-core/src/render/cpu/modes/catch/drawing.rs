@@ -5,6 +5,7 @@
 
 use crate::render::canvas::Img;
 use crate::render::scene::FrameSceneBuilder;
+pub(crate) use crate::render::shared::catch::skin::draw_catch_object_skin;
 
 use super::objects::{ObjType, RenderObject};
 
@@ -108,6 +109,13 @@ pub(crate) fn draw_catch_object_scene(
 ) {
     if alpha == 0 {
         return;
+    }
+    if let Some(skin) = scene.skin().cloned() {
+        if draw_catch_object_skin(&skin, object, position, diameter, alpha, |sprite, spec| {
+            scene.skin_sprite(sprite, spec);
+        }) {
+            return;
+        }
     }
     let center = position.map(|value| value as f32);
     let radius = diameter as f32 / 2.0;

@@ -6,6 +6,8 @@ use crate::render::shared::standard::animation::{
 
 use crate::model::{BreakPeriod, StandardHitObject};
 use crate::render::canvas::Img;
+use crate::render::shared::standard::appearance::{rgba, ArgonCircle};
+use crate::render::shared::standard::skin as std_skin;
 
 use super::alpha::*;
 use super::constants::*;
@@ -16,10 +18,11 @@ use super::follow_points::{
     build_sprite, follow_point_position, follow_point_state, sprite_height_key,
 };
 use super::slider::{
-    darken, draw_cached_slider_body, draw_ring_aa, draw_slider_body, draw_slider_reverse_arrows,
+    draw_cached_slider_body, draw_ring_aa, draw_slider_body, draw_slider_reverse_arrows,
     draw_slider_ticks, fill_circle_gradient_aa, get_slider_render_data, is_full_slider_body,
     resized_with_alpha, slider_snaked_range, with_alpha,
 };
+use crate::render::shared::standard::circle::{self, DefaultLayer, HeadState};
 use crate::render::text::{draw_text, text_size};
 
 // ——— 帧渲染 ———
@@ -56,6 +59,21 @@ pub(super) fn draw_follow_points(
         if alpha <= 0.0 {
             continue;
         }
+        if let Some(skin) = context.custom_skin.as_deref() {
+            let world = follow_point_position(point, progress);
+            let center = to_frame_point(world.0, world.1, &context.frame_layout);
+            if std_skin::draw_follow_point_skin(
+                frame,
+                context,
+                skin,
+                center,
+                point,
+                snapshot_time,
+                (alpha, progress),
+            ) {
+                continue;
+            }
+        }
         let height = sprite_height_key(&context.settings, context.frame_layout.scale, progress);
         // 旋转角度取整到 1°，与滑条球箭头、折返箭头一致地复用同一张精灵。
         let angle = py_round(point.rotation);
@@ -81,13 +99,6 @@ pub(super) fn draw_hit_circle(
     snapshot_time: i64,
 ) {
     let hit_object = &context.hit_objects[index];
-    let combo = context.combo_info[index];
-    let alpha = object_alpha(
-        hit_object.start_time,
-        hit_object.start_time,
-        snapshot_time,
-        &context.settings,
-    );
     if context.settings.traceable {
         // TC：只显示接近圈，跳过打击圈主体。
         return;
@@ -98,10 +109,9 @@ pub(super) fn draw_hit_circle(
         frame,
         context,
         cache,
+        index,
         center,
-        combo.color,
-        alpha,
-        &combo.number.to_string(),
+        HeadState::preview(hit_object.start_time, snapshot_time, &context.settings),
     );
 }
 
@@ -124,11 +134,12 @@ pub(super) fn draw_slider_state(
     cache: &mut RenderCache,
     index: usize,
     snapshot_time: i64,
-    head_opacity: Option<f64>,
+    replay_head: Option<HeadState>,
     tracking: bool,
 ) {
     let hit_object = &context.hit_objects[index];
     let combo = context.combo_info[index];
+    let color = combo.color_for_skin(context.custom_skin.as_deref());
     let alpha = slider_body_alpha(hit_object, snapshot_time, &context.settings);
     let overlay_alpha = normal_object_alpha(
         hit_object.start_time,
@@ -146,7 +157,7 @@ pub(super) fn draw_slider_state(
             cache,
             index,
             &slider_data,
-            combo.color,
+            color,
             alpha,
             context.settings.traceable,
         );
@@ -156,10 +167,25 @@ pub(super) fn draw_slider_state(
             frame,
             context,
             &visible_path,
-            combo.color,
+            color,
             alpha,
             context.settings.traceable,
         );
+    }
+
+    if alpha > 0.0 && snaked_end >= 0.999 && !context.settings.traceable {
+        if let Some(skin) = context.custom_skin.as_deref() {
+            let (tx, ty) =
+                crate::domain::shared::slider_path::path_position_at(&slider_data.timing_path, 1.0);
+            std_skin::draw_slider_end_skin(
+                frame,
+                context,
+                skin,
+                [tx as f32, ty as f32],
+                color,
+                super::slider::alpha_to_byte(alpha),
+            );
+        }
     }
 
     draw_slider_ticks(
@@ -168,7 +194,7 @@ pub(super) fn draw_slider_state(
         cache,
         &slider_data,
         snapshot_time,
-        combo.color,
+        color,
         overlay_alpha,
     );
 
@@ -181,7 +207,7 @@ pub(super) fn draw_slider_state(
         snapshot_time,
         snaked_start,
         snaked_end,
-        combo.color,
+        color,
         alpha,
     );
     super::slider::draw_slider_ball_tracking(
@@ -191,29 +217,15 @@ pub(super) fn draw_slider_state(
         &slider_data,
         hit_object,
         snapshot_time,
-        combo.color,
+        color,
         overlay_alpha,
         tracking,
     );
-    let head_alpha = head_opacity.unwrap_or_else(|| {
-        slider_head_alpha(
-            hit_object,
-            snapshot_time,
-            &context.settings,
-            snaked_start,
-            snaked_end,
-        )
-    });
-    if head_alpha > 0.0 && !context.settings.traceable {
-        draw_circle_piece(
-            frame,
-            context,
-            cache,
-            slider_data.head_center,
-            combo.color,
-            head_alpha,
-            &combo.number.to_string(),
-        );
+    if !context.settings.traceable {
+        let head = replay_head.unwrap_or_else(|| {
+            HeadState::preview(hit_object.start_time, snapshot_time, &context.settings)
+        });
+        draw_circle_piece(frame, context, cache, index, slider_data.head_center, head);
     }
 }
 
@@ -244,18 +256,26 @@ pub(super) fn draw_approach_circle(
     else {
         return;
     };
+    let alpha_byte = super::slider::alpha_to_byte(approach.opacity);
+    if let Some(skin) = context.custom_skin.as_deref() {
+        if std_skin::draw_approach_skin(
+            frame,
+            skin,
+            approach.center,
+            approach.diameter,
+            color,
+            approach.opacity,
+        ) {
+            return;
+        }
+    }
     draw_ring_aa(
         frame,
         approach.center.0,
         approach.center.1,
         approach.diameter / 2.0,
         (approach.diameter * 0.03).max(1.0),
-        [
-            color[0],
-            color[1],
-            color[2],
-            super::slider::alpha_to_byte(approach.opacity),
-        ],
+        [color[0], color[1], color[2], alpha_byte],
     );
 }
 
@@ -265,69 +285,80 @@ pub(super) fn draw_circle_piece(
     frame: &mut Img,
     context: &RenderContext,
     cache: &mut RenderCache,
+    index: usize,
     center: (f64, f64),
+    state: HeadState,
+) {
+    let skin = context.custom_skin.as_deref();
+    let combo = context.combo_info[index];
+    let diameter = context.frame_circle_diameter;
+    circle::draw(
+        frame,
+        context,
+        skin,
+        index,
+        center,
+        state,
+        |frame, layer, opacity| match layer {
+            DefaultLayer::Base => draw_procedural_circle_base(
+                frame,
+                cache,
+                center,
+                diameter,
+                combo.color_for_skin(skin),
+                opacity,
+            ),
+            DefaultLayer::Number { scale } => draw_number(
+                frame,
+                context,
+                cache,
+                &combo.number.to_string(),
+                center,
+                diameter as f64 * f64::from(scale),
+                opacity,
+            ),
+        },
+    );
+}
+
+fn draw_procedural_circle_base(
+    frame: &mut Img,
+    cache: &mut RenderCache,
+    center: (f64, f64),
+    diameter: i64,
     color: [u8; 3],
     alpha: f64,
-    number: &str,
 ) {
-    if alpha <= 0.0 {
-        return;
-    }
-    let d = context.frame_circle_diameter;
-    let pos_x = py_round(center.0 - d as f64 / 2.0);
-    let pos_y = py_round(center.1 - d as f64 / 2.0);
-    {
-        let piece = cache
-            .procedural
-            .entry((ID_CIRCLE_PIECE, color))
-            .or_insert_with(|| build_circle_piece(d, color));
-        let img = with_alpha(
-            &mut cache.resized_alpha,
-            piece,
-            color_id(ID_CIRCLE_PIECE, color),
-            alpha,
-        );
-        frame.alpha_composite(img, pos_x, pos_y);
-    }
-    draw_number(frame, context, cache, number, center, d, alpha);
+    let pos_x = py_round(center.0 - diameter as f64 / 2.0);
+    let pos_y = py_round(center.1 - diameter as f64 / 2.0);
+    let piece = cache
+        .procedural
+        .entry((ID_CIRCLE_PIECE, color))
+        .or_insert_with(|| build_circle_piece(diameter, color));
+    let img = with_alpha(
+        &mut cache.resized_alpha,
+        piece,
+        color_id(ID_CIRCLE_PIECE, color),
+        alpha,
+    );
+    frame.alpha_composite(img, pos_x, pos_y);
 }
 
 fn build_circle_piece(diameter: i64, color: [u8; 3]) -> Img {
     let d = diameter.max(1);
     let mut img = Img::new(d as u32, d as u32, [0, 0, 0, 0]);
     let c = d as f64 / 2.0;
-    let border = d as f64 * super::constants::ARGON_BORDER_RATIO;
-    // C# Argon：outerFill = accentColour.Darken(4)。
-    let dark = darken(color, 4.0);
-
-    // 1. outerFill: 深色填充圆
-    img.fill_circle_aa(
-        c,
-        c,
-        (d as f64 - 1.0) / 2.0,
-        [dark[0], dark[1], dark[2], 255],
-    );
-    // 2. border: 白色外环
-    draw_ring_aa(&mut img, c, c, d as f64 / 2.0, border, [255, 255, 255, 255]);
-
-    // 3. outerGradient: 外层亮渐变 (accentColour -> accentColour.Darken(0.1))
-    let outer_d = (d as f64 - 4.0 * border).max(0.0);
-    fill_circle_gradient_aa(&mut img, c, c, outer_d / 2.0, color, darken(color, 0.1));
-
-    // 4. innerGradient: 内层暗渐变 (accentColour.Darken(0.5) -> accentColour.Darken(0.6))
-    let inner_d = (outer_d - 2.0 * 2.5 * border).max(0.0);
-    fill_circle_gradient_aa(
-        &mut img,
-        c,
-        c,
-        inner_d / 2.0,
-        darken(color, 0.5),
-        darken(color, 0.6),
-    );
-
-    // 5. innerFill: 最内层深色填充 (同 outerFill 颜色)
-    let fill_d = (inner_d - 2.0 * 2.5 * border).max(0.0);
-    img.fill_circle_aa(c, c, fill_d / 2.0, [dark[0], dark[1], dark[2], 255]);
+    let circle = ArgonCircle::new(d as f64, color);
+    let fill = rgba(circle.fill, 255);
+    img.fill_circle_aa(c, c, c - 0.5, fill);
+    draw_ring_aa(&mut img, c, c, c, circle.border, [255; 4]);
+    for (radius, [top, bottom]) in [
+        (circle.outer_radius, circle.outer),
+        (circle.inner_radius, circle.inner),
+    ] {
+        fill_circle_gradient_aa(&mut img, c, c, radius, top, bottom);
+    }
+    img.fill_circle_aa(c, c, circle.inner_radius - circle.gradient_width, fill);
     img
 }
 
@@ -337,10 +368,10 @@ fn draw_number(
     cache: &mut RenderCache,
     number: &str,
     center: (f64, f64),
-    circle_diameter: i64,
+    circle_diameter: f64,
     alpha: f64,
 ) {
-    let digit_height = py_round(circle_diameter as f64 * 0.30).max(1);
+    let digit_height = py_round(circle_diameter * 0.30).max(1);
     let digits: Vec<usize> = number
         .chars()
         .filter_map(|c| c.to_digit(10).map(|d| d as usize))

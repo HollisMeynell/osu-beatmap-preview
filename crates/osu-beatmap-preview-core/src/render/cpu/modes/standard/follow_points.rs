@@ -320,6 +320,8 @@ mod tests {
             object_scale: 1.0,
             preempt_ms,
             fade_in_ms: 400.0,
+            hit_animations: false,
+            hit_lighting: false,
             hidden: false,
             hidden_only_approach: false,
             traceable: false,

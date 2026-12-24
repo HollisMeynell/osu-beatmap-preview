@@ -226,14 +226,17 @@ mod osr {
                 font: font.map(Arc::new),
                 config: Arc::clone(&session.options.core_config),
             }));
-            session.prepare_replay_source()?;
+            session.prepare_replay_source(session.resources.skin.clone())?;
             session.seek(0.0, session.timeline.absolute_start_ms as f64);
             Ok(session)
         }
         pub fn replay_timeline(&self) -> Option<&GameplayTimeline> {
             self.osr.as_ref().map(|r| r.gameplay.as_ref())
         }
-        pub(super) fn prepare_replay_source(&mut self) -> Result<()> {
+        pub(super) fn prepare_replay_source(
+            &mut self,
+            skin: Option<Arc<crate::skin::Skin>>,
+        ) -> Result<()> {
             let osr = self.osr.as_ref().expect("仅 OSR 会话构建回放源");
             let mut cfg = (*osr.config).clone();
             let native_height = config::with_config(Arc::clone(&osr.config), || {
@@ -276,11 +279,12 @@ mod osr {
                     )
                 }
                 PreparedReplay::Mania(prepared) => {
-                    crate::render::wgpu::modes::mania::prepare_replay(
+                    crate::render::wgpu::modes::mania::prepare_replay_with_skin(
                         Arc::clone(prepared),
                         Arc::clone(&osr.gameplay),
                         osr.font.as_ref().map(|f| (**f).clone()),
                         self.options.render.dimensions(),
+                        skin.as_ref(),
                     )
                 }
                 PreparedReplay::Taiko(prepared) => {
@@ -291,7 +295,8 @@ mod osr {
                         self.options.render.dimensions(),
                     )
                 }
-            })?;
+            })?
+            .with_skin(skin);
             self.options.core_config = config;
             Ok(())
         }
@@ -679,6 +684,7 @@ impl RealtimeSession {
             &settings,
             time_axis,
             &options.core_config,
+            bundle.skin.clone(),
         )?;
         // 故事板贴图同样转成 Arc<Img>，单张贴图损坏按缺失处理（缺图静默跳过）。
         let storyboard = bundle.storyboard.take().map(prepare_storyboard);
@@ -776,6 +782,7 @@ impl RealtimeSession {
             &settings,
             TimeAxis::new(first),
             &self.options.core_config,
+            self.resources.skin.clone(),
         )?;
         let speed = if settings.speed_multiplier > 0.0 {
             settings.speed_multiplier
@@ -816,6 +823,7 @@ impl RealtimeSession {
                 &self.settings,
                 TimeAxis::new(self.timeline.first_object_ms),
                 &config,
+                self.resources.skin.clone(),
             )?;
         }
         self.options.core_config = config;
@@ -842,6 +850,7 @@ impl RealtimeSession {
                 &self.settings,
                 TimeAxis::new(self.timeline.first_object_ms),
                 &config,
+                self.resources.skin.clone(),
             )?;
         }
         self.options.core_config = config;
@@ -872,9 +881,27 @@ impl RealtimeSession {
                 &self.settings,
                 TimeAxis::new(self.timeline.first_object_ms),
                 &config,
+                self.resources.skin.clone(),
             )?;
         }
         self.options.core_config = config;
+        Ok(())
+    }
+
+    /// 切换皮肤时保留谱面、音乐、播放位置与 Mods。
+    pub fn set_skin(&mut self, skin: Option<Arc<crate::skin::Skin>>) -> Result<()> {
+        match (&self.resources.skin, &skin) {
+            (None, None) => return Ok(()),
+            (Some(old), Some(new)) if Arc::ptr_eq(old, new) => return Ok(()),
+            _ => {}
+        }
+        // 只有 Mania 回放把皮肤列宽和判定线固化在绘制计划中，其余帧源逐帧读取皮肤。
+        #[cfg(feature = "replay")]
+        if self.osr.is_some() && self.mode == RealtimeMode::Mania {
+            self.prepare_replay_source(skin.clone())?;
+        }
+        self.source.set_skin(skin.clone());
+        self.resources.skin = skin;
         Ok(())
     }
 
@@ -989,7 +1016,7 @@ impl RealtimeSession {
         self.options.render.height = height;
         #[cfg(feature = "replay")]
         if self.osr.is_some() {
-            self.prepare_replay_source()?;
+            self.prepare_replay_source(self.resources.skin.clone())?;
         }
         Ok(())
     }
@@ -1176,13 +1203,7 @@ fn parse_mode(value: &str) -> Result<i32> {
 }
 
 fn mode_from_i32(value: i32) -> Result<RealtimeMode> {
-    match value {
-        0 => Ok(RealtimeMode::Standard),
-        1 => Ok(RealtimeMode::Taiko),
-        2 => Ok(RealtimeMode::Catch),
-        3 => Ok(RealtimeMode::Mania),
-        _ => Err(PreviewError::new("unsupported beatmap mode")),
-    }
+    RealtimeMode::from_id(value).ok_or_else(|| PreviewError::new("unsupported beatmap mode"))
 }
 
 fn converted_beatmap(
@@ -1224,14 +1245,20 @@ fn prepare_source(
     settings: &ModSettings,
     time_axis: TimeAxis,
     core_config: &Arc<config::CoreConfig>,
+    skin: Option<Arc<crate::skin::Skin>>,
 ) -> Result<crate::render::wgpu::RealtimeFrameSource> {
     config::with_config(Arc::clone(core_config), || match target_mode {
         0 => crate::render::wgpu::prepare_standard(beatmap, Some(settings), time_axis),
         1 => crate::render::wgpu::prepare_taiko(beatmap, Some(settings)),
         2 => crate::render::wgpu::prepare_catch(beatmap, Some(settings)),
-        3 => crate::render::wgpu::prepare_mania(beatmap, Some(settings)),
+        3 => crate::render::wgpu::modes::mania::prepare_realtime_with_skin(
+            beatmap,
+            Some(settings),
+            skin.as_ref(),
+        ),
         _ => unreachable!("解析器已经校验 ruleset 模式"),
     })
+    .map(|source| source.with_skin(skin))
     .map_err(|error| PreviewError::render(error.to_string()))
 }
 

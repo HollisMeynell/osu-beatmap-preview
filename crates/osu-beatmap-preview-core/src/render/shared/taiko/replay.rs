@@ -1,5 +1,5 @@
 //! Taiko 回放共享绘制计划；GIF、CPU 视频与 WebGPU 复用真实输入和判定。
-use super::feedback;
+use super::{beat::BeatTimeline, feedback};
 use crate::render::shared::replay::{
     feedback::FeedbackVisuals,
     font::ArgonFont,
@@ -9,7 +9,7 @@ use crate::render::shared::replay::{
 use crate::render::{
     canvas::Img,
     cpu::modes::taiko::{
-        animation_render::*, autoplay::Autoplay, constants::*, notes::RenderCache, timing::*,
+        animation_render::*, autoplay::Autoplay, constants::*, notes::RenderCache, skin, timing::*,
     },
     geometry::{taiko_playfield_top, OutputFormat, PixelRect},
     scene::FrameSceneBuilder,
@@ -45,6 +45,7 @@ pub struct ReplayRenderPlan {
     gameplay: Arc<GameplayTimeline>,
     objects: Vec<PreparedTaikoHitObject>,
     lines: Vec<PreparedAnimationPoint>,
+    beats: BeatTimeline,
     track: Arc<Img>,
     autoplay: Autoplay,
     flashlight: Option<VisibilityTimeline>,
@@ -114,6 +115,7 @@ impl ReplayRenderPlan {
         track_layout.first_row_top = 0;
         let mut track = Img::new(layout.image_width as u32, layout.row_height as u32, [0; 4]);
         draw_row_background(&mut track, &track_layout, 0);
+        let beats = BeatTimeline::new(&beatmap.timing_points);
         let classic = matches!(gameplay.policy, ReplayPolicy::Taiko(p) if p.classic);
         let autoplay = Autoplay::from_replay(&objects, &gameplay, &layout, classic);
         let flashlight = mods
@@ -129,6 +131,7 @@ impl ReplayRenderPlan {
             gameplay,
             objects,
             lines,
+            beats,
             track: Arc::new(track),
             autoplay,
             flashlight,
@@ -140,11 +143,37 @@ impl ReplayRenderPlan {
     pub fn draw_frame(&self, image: &mut Img, time: i64) {
         self.draw_to(image, time);
     }
+    pub fn draw_frame_with_skin(
+        &self,
+        image: &mut Img,
+        time: i64,
+        skin: Option<&Arc<crate::skin::Skin>>,
+    ) {
+        let Some(skin) = skin else {
+            self.draw_frame(image, time);
+            return;
+        };
+        let mut target = crate::render::shared::draw::SkinnedImg::new(image, Some(skin), time);
+        self.draw_to(&mut target, time);
+    }
     pub fn draw_scene(&self, scene: &mut FrameSceneBuilder, time: i64) {
         self.draw_to(scene, time);
     }
     pub fn draw_overlay(&self, image: &mut Img, time: i64) {
         self.overlay_to(image, time);
+    }
+    pub fn draw_overlay_with_skin(
+        &self,
+        image: &mut Img,
+        time: i64,
+        skin: Option<&Arc<crate::skin::Skin>>,
+    ) {
+        let Some(skin) = skin else {
+            self.draw_overlay(image, time);
+            return;
+        };
+        let mut target = crate::render::shared::draw::SkinnedImg::new(image, Some(skin), time);
+        self.overlay_to(&mut target, time);
     }
     pub fn draw_scene_overlay(&self, scene: &mut FrameSceneBuilder, time: i64) {
         self.overlay_to(scene, time);
@@ -166,15 +195,31 @@ impl ReplayRenderPlan {
                 judgement_line_x(&self.layout) as f64,
                 gif_row_center_y(0, &self.layout) as f64,
             ];
+            let scale = self.layout.row_height as f64 / TAIKO_BASE_HEIGHT;
+            let age = time as f64 - event.time;
+            if let Some(skin) = target.skin().cloned() {
+                let strong =
+                    self.objects[event.object_id].hit_object.hitsound & HIT_SOUNDS_STRONG != 0;
+                if feedback::draw_judgement_skinned(
+                    target,
+                    &skin,
+                    event.result,
+                    strong,
+                    position,
+                    scale,
+                    age,
+                ) {
+                    continue;
+                }
+            }
             feedback::draw_judgement(
                 target,
                 &self.feedback,
                 event.result,
                 event.id,
                 position,
-                self.layout.row_height as f64 / TAIKO_BASE_HEIGHT,
                 self.layout.row_height,
-                time as f64 - event.time,
+                age,
             );
         }
         if let Some(timeline) = &self.flashlight {
@@ -213,7 +258,27 @@ impl ReplayRenderPlan {
         let center_y = gif_row_center_y(0, layout);
         let left = judgement_line_x(layout);
         let right = layout.playfield_left + layout.left_panel_width + layout.right_panel_width;
-        target.shared_sprite(&self.track, 0, gif_row_top(0, layout));
+        let skin = target.skin().cloned();
+        let last_hit = self
+            .gameplay
+            .events_between(time as f64 - 80.0, time as f64)
+            .iter()
+            .rev()
+            .find(|event| {
+                event.kind == crate::gameplay::events::EventKind::Judgement && event.result.is_hit()
+            })
+            .map(|event| event.time);
+        let frame = self.beats.frame(
+            time,
+            self.gameplay.state_at(time as f64).combo as usize,
+            last_hit,
+        );
+        if let Some(skin) = skin.as_deref().filter(|skin| skin::has_track_skin(skin)) {
+            skin::draw_track_background(target, layout, Some(skin));
+            skin::draw_track_effects(target, layout, skin, frame);
+        } else {
+            target.shared_sprite(&self.track, 0, gif_row_top(0, layout));
+        }
         for line in &self.lines {
             let alpha =
                 crate::render::cpu::modes::taiko::animation::measure_line_alpha(line.time, time);
@@ -238,11 +303,10 @@ impl ReplayRenderPlan {
             let mut cache = cache.borrow_mut();
             for (id, object) in self.objects.iter().enumerate().rev() {
                 let state = TaikoReplayDrawState::from(&self.gameplay.objects[id]);
-                draw_hit_object_state(target, object, layout, 0, time, &mut cache, Some(&state));
+                draw_hit_object_state(target, object, layout, 0, frame, &mut cache, Some(&state));
             }
-            for (sprite, (x, y), alpha) in self.autoplay.sprites(layout, 0, time, &mut cache) {
-                target.sprite_opacity(&Arc::new(sprite), x, y, alpha);
-            }
+            self.autoplay
+                .draw_to_canvas(target, layout, frame, &mut cache);
         });
     }
 }
