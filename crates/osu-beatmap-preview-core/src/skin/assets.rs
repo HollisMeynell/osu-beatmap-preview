@@ -1,8 +1,8 @@
-//! 四模式与通用皮肤素材的强类型集合.
+//! 四模式与通用皮肤素材的强类型集合。
 
 use super::{SkinAnimation, SkinConfig, SkinSprite};
 
-/// 已加载并按模块分类的皮肤数据与配置.
+/// 已加载并按模块分类的皮肤数据与配置。
 #[derive(Debug, Clone, Default)]
 pub struct Skin {
     pub config: SkinConfig,
@@ -13,7 +13,16 @@ pub struct Skin {
     pub mania: ManiaSkinAssets,
 }
 
-/// 分数或连击使用的数字与符号贴图.
+impl Skin {
+    /// 仅提供 HUD、光标等独立素材时，保留默认滑条样式。
+    pub(crate) fn uses_legacy_slider(&self) -> bool {
+        self.standard.hit_circle.is_some()
+            || self.config.colours.slider_border.is_some()
+            || self.config.colours.slider_track_override.is_some()
+    }
+}
+
+/// 分数或连击使用的数字与符号贴图。
 #[derive(Debug, Clone, Default)]
 pub struct DigitSprites {
     pub digits: [Option<SkinSprite>; 10],
@@ -23,7 +32,7 @@ pub struct DigitSprites {
     pub x: Option<SkinSprite>,
 }
 
-/// 跨模式共用的 HUD, 光标与通用判定素材.
+/// 跨模式共用的 HUD，光标与通用判定素材。
 #[derive(Debug, Clone, Default)]
 pub struct CommonSkinAssets {
     pub cursor: Option<SkinSprite>,
@@ -56,7 +65,7 @@ pub struct CommonSkinAssets {
     pub play_warning_arrow: Option<SkinSprite>,
 }
 
-/// Standard 模式游玩物件素材.
+/// Standard 模式游玩物件素材。
 #[derive(Debug, Clone, Default)]
 pub struct StandardSkinAssets {
     pub hit_circle: Option<SkinSprite>,
@@ -90,13 +99,13 @@ pub struct StandardSkinAssets {
     pub spinner_glow: Option<SkinSprite>,
 }
 
-/// Taiko 模式游玩物件, 鼓面与专属判定素材.
+/// Taiko 模式游玩物件，鼓面与专属判定素材。
 #[derive(Debug, Clone, Default)]
 pub struct TaikoSkinAssets {
     pub hit_circle: Option<SkinSprite>,
-    pub hit_circle_overlay: Option<SkinSprite>,
+    pub hit_circle_overlay: Option<SkinAnimation>,
     pub big_circle: Option<SkinSprite>,
-    pub big_circle_overlay: Option<SkinSprite>,
+    pub big_circle_overlay: Option<SkinAnimation>,
     pub slider: Option<SkinSprite>,
     pub slider_fail: Option<SkinSprite>,
     pub roll_middle: Option<SkinSprite>,
@@ -117,7 +126,7 @@ pub struct TaikoSkinAssets {
     pub spinner_warning: Option<SkinSprite>,
 }
 
-/// Catch 模式水果与接盘角色素材.
+/// Catch 模式水果与接盘角色素材。
 #[derive(Debug, Clone, Default)]
 pub struct CatchSkinAssets {
     pub fruit_pear: Option<SkinSprite>,
@@ -138,7 +147,7 @@ pub struct CatchSkinAssets {
     pub catcher_kiai: Option<SkinAnimation>,
 }
 
-/// Mania 模式单列按键与音符素材.
+/// Mania 模式单列按键与音符素材。
 #[derive(Debug, Clone, Default)]
 pub struct ManiaColumnAssets {
     pub key: Option<SkinSprite>,
@@ -149,7 +158,7 @@ pub struct ManiaColumnAssets {
     pub note_tail: Option<SkinAnimation>,
 }
 
-/// Mania 模式分列音符, 轨道, 光效与专属判定素材.
+/// Mania 模式分列音符，轨道，光效与专属判定素材。
 #[derive(Debug, Clone, Default)]
 pub struct ManiaSkinAssets {
     pub columns: Vec<ManiaColumnAssets>,

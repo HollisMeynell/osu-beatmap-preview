@@ -30,6 +30,14 @@ fn main() {
 /// 「忘记同步静态副本导致全部 404」的问题）；CLI 也用同一份来源，两边不会走偏。
 /// 资源本身是压缩过的 ogg，36 个文件合计约 240 KiB。
 fn generate_hitsound_assets(manifest_dir: &std::path::Path, out_dir: &std::path::Path) {
+    if std::env::var_os("CARGO_FEATURE_HITSOUND_ASSETS").is_none() {
+        let generated = "// hitsound-assets feature 未启用，不内嵌打击音资源。\n\n\
+             pub static HITSOUND_ASSETS: &[(&str, &[u8])] = &[];\n";
+        std::fs::write(out_dir.join("hitsound_assets.rs"), generated)
+            .expect("必须写入空的内嵌打击音资源表");
+        return;
+    }
+
     let hitsound_dir = manifest_dir.join("../../assets/hitsound");
     println!("cargo:rerun-if-changed={}", hitsound_dir.display());
 

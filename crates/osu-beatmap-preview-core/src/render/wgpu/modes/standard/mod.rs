@@ -19,17 +19,21 @@ use crate::render::cpu::modes::standard::follow_points::{
     build_sprite, follow_point_height, follow_point_position, follow_point_state,
 };
 use crate::render::cpu::modes::standard::slider::{
-    alpha_to_byte, build_reverse_arrow, darken, get_slider_render_data, rotate_arrow_point,
-    slider_ball_arrow_angle, slider_ball_arrow_geometry, slider_snaked_range, SliderRenderData,
+    alpha_to_byte, build_reverse_arrow, get_slider_render_data, rotate_arrow_point,
+    slider_ball_arrow_geometry, slider_snaked_range, SliderRenderData,
 };
 use crate::render::geometry::{GameMode, OutputFormat};
 use crate::render::scene::{FrameScene, FrameSceneBuilder, SceneRect};
+use crate::render::shared::standard::appearance::{
+    ball_gradient, rgba, slider_colors, ArgonCircle,
+};
+use crate::render::shared::standard::circle::{self, DefaultLayer, HeadState};
 use crate::render::text::{render_text_sprite, scaled_bitmap_font_height};
 use crate::render::wgpu::RealtimeFrameSource;
 
 #[cfg(feature = "replay")]
 pub mod osr;
-pub(crate) mod skin;
+use crate::render::shared::standard::skin;
 
 struct PreparedSlider {
     data: Arc<SliderRenderData>,
@@ -304,10 +308,9 @@ fn draw_follow_points(
                 context,
                 skin,
                 center,
-                point.rotation,
-                (time as f64 - point.fade_in_time).max(0.0),
-                progress,
-                alpha_to_byte(alpha),
+                point,
+                time,
+                (alpha, progress),
             )
         }) {
             continue;
@@ -334,23 +337,14 @@ fn draw_hit_circle(
         return;
     }
     let object = &context.hit_objects[index];
-    let alpha = object_alpha(
-        object.start_time,
-        object.start_time,
-        time,
-        &context.settings,
-    );
     let world = stacked_position(object, &context.settings);
-    let color = context.combo_info[index].color_for_skin(scene.skin().map(Arc::as_ref));
     draw_circle_piece(
         scene,
         context,
         digits,
+        index,
         to_frame_point(world.0, world.1, &context.frame_layout),
-        color,
-        alpha,
-        context.combo_info[index].number,
-        skin::CircleKind::HitCircle,
+        HeadState::preview(object.start_time, time, &context.settings),
     );
 }
 
@@ -373,7 +367,7 @@ fn draw_slider_state(
     digits: &[Arc<Img>],
     index: usize,
     time: i64,
-    replay_head: Option<f64>,
+    replay_head: Option<HeadState>,
     tracking: bool,
 ) {
     let object = &context.hit_objects[index];
@@ -389,9 +383,12 @@ fn draw_slider_state(
     };
     if path.len() >= 2 && body_alpha > 0.0 {
         let alpha = alpha_to_byte(body_alpha);
-        let (border, body) =
-            skin::slider_colors(context, scene.skin().map(Arc::as_ref), color, alpha);
-        let (outer, inner) = context.slider_body_widths(scene.skin().is_some());
+        let slider_skin = scene
+            .skin()
+            .map(Arc::as_ref)
+            .filter(|s| s.uses_legacy_slider());
+        let (border, body) = slider_colors(slider_skin, color, alpha, context.settings.traceable);
+        let (outer, inner) = context.slider_body_widths(slider_skin.is_some());
         scene.slider_mesh(path, outer as f32, inner as f32, border, body);
     }
     if body_alpha > 0.0 && snake_end >= 0.999 && !context.settings.traceable {
@@ -427,20 +424,10 @@ fn draw_slider_state(
         time,
         tracking,
     );
-    let head_alpha = replay_head.unwrap_or_else(|| {
-        slider_head_alpha(object, time, &context.settings, snake_start, snake_end)
-    });
-    if head_alpha > 0.0 && !context.settings.traceable {
-        draw_circle_piece(
-            scene,
-            context,
-            digits,
-            slider.data.head_center,
-            color,
-            head_alpha,
-            context.combo_info[index].number,
-            skin::CircleKind::SliderStart,
-        );
+    if !context.settings.traceable {
+        let head = replay_head
+            .unwrap_or_else(|| HeadState::preview(object.start_time, time, &context.settings));
+        draw_circle_piece(scene, context, digits, index, slider.data.head_center, head);
     }
 }
 
@@ -542,17 +529,19 @@ fn draw_slider_ball(
     time: i64,
     tracking: bool,
 ) {
-    if !(object.start_time..=object.end_time).contains(&time) || alpha <= 0.0 {
+    let Some(ball) = crate::render::shared::standard::animation::SliderBall::at(
+        object,
+        &slider.timing_path,
+        time,
+        color,
+        alpha,
+    ) else {
         return;
-    }
-    let completion =
-        (time - object.start_time) as f64 / (object.end_time - object.start_time).max(1) as f64;
-    let progress = slider_path_progress(object.slider_repeats.max(1) as i64, completion);
-    let center =
-        crate::domain::shared::slider_path::path_position_at(&slider.timing_path, progress);
-    let point = [center.0 as f32, center.1 as f32];
-    let elapsed_ms = (time - object.start_time).max(0) as f64;
-    let alpha_byte = alpha_to_byte(alpha);
+    };
+    let center = ball.center;
+    let point = ball.point();
+    let elapsed_ms = ball.elapsed_ms;
+    let alpha_byte = ball.alpha;
     let follow_radius = context.slider_follow_size as f32 / 2.0;
     let follow_border = (4.0 * context.frame_circle_diameter as f64 / 128.0).max(1.0) as f32;
     if tracking
@@ -577,32 +566,29 @@ fn draw_slider_ball(
             [color[0], color[1], color[2], alpha_to_byte(alpha * 0.7)],
         );
     }
-    if scene.skin().cloned().is_some_and(|skin| {
-        skin::draw_slider_ball_skin(
-            scene, context, &skin, slider, object, point, completion, elapsed_ms, color, alpha_byte,
-        )
-    }) {
+    if scene
+        .skin()
+        .cloned()
+        .is_some_and(|skin| skin::draw_slider_ball_skin(scene, context, &skin, &ball))
+    {
         return;
     }
     let radius = context.slider_ball_size as f32 / 2.0;
-    scene.circle(
-        point,
-        radius,
-        [color[0], color[1], color[2], alpha_to_byte(alpha)],
-    );
-    scene.ring(
-        point,
-        radius,
-        (2.5 * context.frame_circle_diameter as f64 * ARGON_BORDER_RATIO).max(1.0) as f32,
-        [255, 255, 255, alpha_to_byte(alpha)],
-    );
+    let border = (2.5 * context.frame_circle_diameter as f64 * ARGON_BORDER_RATIO) as f32;
+    // 白边遮住渐变两端，裁去相应范围以免淡入时在边框下重复混色。
+    let [top, bottom] = ball_gradient(color);
+    let inset = border / (2.0 * radius);
+    let colors = [inset, 1.0 - inset].map(|t| {
+        let rgb = std::array::from_fn(|i| {
+            (top[i] as f32 + (bottom[i] as f32 - top[i] as f32) * t).round() as u8
+        });
+        rgba(rgb, alpha_byte)
+    });
+    scene.gradient_ring(point, radius - border, 0.0, colors);
+    scene.ring(point, radius, border, [255, 255, 255, alpha_byte]);
     // 方向箭头：与 CPU 路径共用几何参数，用两段线段加三个圆头拼出 `>` 形
     // （`Line` 命令没有旋转，圆头也要显式补上），朝向由共享的旋转函数解析计算。
-    if let Some(angle) = slider_ball_arrow_angle(
-        &slider.timing_path,
-        object.slider_repeats.max(1) as i64,
-        completion,
-    ) {
+    if let Some(angle) = ball.angle_degrees() {
         let arrow = slider_ball_arrow_geometry(context.frame_circle_diameter as f64);
         let white = [255, 255, 255, alpha_to_byte(alpha)];
         let thickness = arrow.thickness as f32;
@@ -686,79 +672,78 @@ fn draw_approach_circle(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_circle_piece(
     scene: &mut FrameSceneBuilder,
     context: &RenderContext,
     digit_masks: &[Arc<Img>],
+    index: usize,
     center: (f64, f64),
-    color: [u8; 3],
-    alpha: f64,
-    number: u32,
-    kind: skin::CircleKind,
+    state: HeadState,
 ) {
-    if alpha <= 0.0 {
-        return;
-    }
-    let alpha = alpha_to_byte(alpha);
     let skin = scene.skin().cloned();
-    if !skin.as_deref().is_some_and(|skin| {
-        skin::draw_circle_base_skin(scene, context, skin, kind, center, color, alpha)
-    }) {
-        let diameter = context.frame_circle_diameter as f64;
-        let border = diameter * ARGON_BORDER_RATIO;
-        let dark = darken(color, 4.0);
-        let point = [center.0 as f32, center.1 as f32];
-        scene.circle(
-            point,
-            ((diameter - 1.0) / 2.0) as f32,
-            [dark[0], dark[1], dark[2], alpha],
-        );
-        scene.ring(
-            point,
-            (diameter / 2.0) as f32,
-            border as f32,
-            [255, 255, 255, alpha],
-        );
-        let outer = ((diameter - 4.0 * border).max(0.0) / 2.0) as f32;
-        scene.circle(point, outer, [color[0], color[1], color[2], alpha]);
-        let middle = (outer as f64 - 2.5 * border).max(0.0) as f32;
-        let middle_color = darken(color, 0.5);
-        scene.circle(
-            point,
-            middle,
-            [middle_color[0], middle_color[1], middle_color[2], alpha],
-        );
-        scene.circle(
-            point,
-            (middle as f64 - 2.5 * border).max(0.0) as f32,
-            [dark[0], dark[1], dark[2], alpha],
-        );
-    }
+    let combo = context.combo_info[index];
+    circle::draw(
+        scene,
+        context,
+        skin.as_deref(),
+        index,
+        center,
+        state,
+        |scene, layer, opacity| {
+            let alpha = alpha_to_byte(opacity);
+            match layer {
+                DefaultLayer::Number { scale } => draw_number(
+                    scene,
+                    context,
+                    digit_masks,
+                    combo.number,
+                    center,
+                    alpha,
+                    scale,
+                ),
+                DefaultLayer::Base => draw_procedural_circle_base(
+                    scene,
+                    center,
+                    context.frame_circle_diameter as f64,
+                    combo.color_for_skin(skin.as_deref()),
+                    alpha,
+                ),
+            }
+        },
+    );
+}
 
-    let overlay_above = skin
-        .as_deref()
-        .is_none_or(|skin| skin.config.general.hit_circle_overlay_above_number);
-    let draw_overlay = |scene: &mut FrameSceneBuilder| {
-        if let Some(skin) = skin.as_deref() {
-            skin::draw_circle_overlay_skin(scene, context, skin, kind, center, alpha);
-        }
-    };
-    let draw_num = |scene: &mut FrameSceneBuilder| {
-        if !skin
-            .as_deref()
-            .is_some_and(|skin| skin::draw_digits_skin(scene, context, skin, number, center, alpha))
-        {
-            draw_number(scene, context, digit_masks, number, center, alpha);
-        }
-    };
-    if overlay_above {
-        draw_num(scene);
-        draw_overlay(scene);
-    } else {
-        draw_overlay(scene);
-        draw_num(scene);
+fn draw_procedural_circle_base(
+    scene: &mut FrameSceneBuilder,
+    center: (f64, f64),
+    diameter: f64,
+    color: [u8; 3],
+    alpha: u8,
+) {
+    let circle = ArgonCircle::new(diameter, color);
+    let point = [center.0 as f32, center.1 as f32];
+    let fill = rgba(circle.fill, alpha);
+    // 互斥的同心区间等价于 CPU 先合成不透明底图，再整体淡入淡出。
+    let border = circle.border as f32;
+    let radius = (diameter / 2.0) as f32;
+    scene.ring(point, radius, border, [255, 255, 255, alpha]);
+    scene.ring(point, radius - border, border, fill);
+    for (radius, colors) in [
+        (circle.outer_radius, circle.outer),
+        (circle.inner_radius, circle.inner),
+    ] {
+        scene.gradient_ring(
+            point,
+            radius as f32,
+            (radius - circle.gradient_width) as f32,
+            colors.map(|c| rgba(c, alpha)),
+        );
     }
+    scene.circle(
+        point,
+        (circle.inner_radius - circle.gradient_width) as f32,
+        fill,
+    );
 }
 
 fn draw_number(
@@ -768,8 +753,9 @@ fn draw_number(
     number: u32,
     center: (f64, f64),
     alpha: u8,
+    scale: f32,
 ) {
-    let height = (context.frame_circle_diameter as f64 * 0.30)
+    let height = (context.frame_circle_diameter as f64 * f64::from(scale) * 0.30)
         .round()
         .max(1.0) as i64;
     let digits = number

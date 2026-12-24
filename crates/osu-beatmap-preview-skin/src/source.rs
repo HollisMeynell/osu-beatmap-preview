@@ -1,8 +1,8 @@
-//! 皮肤素材源抽象与实现, 支持目录, 内存 zip (.osk/.osz) 和内存文件集合.
+//! 皮肤素材源抽象与实现，支持目录，文件或内存中的 ZIP（.osk/.osz）和内存文件集合。
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read};
+use std::io::{self, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 
 use zip::ZipArchive;
@@ -33,7 +33,7 @@ pub(crate) fn normalize_path(path: &str) -> Option<String> {
         if segment == ".." {
             return None;
         }
-        // 防止 `./c:/a` 折叠后首段变成盘符, 确保重复调用幂等.
+        // 防止 `./c:/a` 折叠后首段变成盘符，确保重复调用幂等。
         if segments.is_empty() && has_drive_prefix(segment) {
             return None;
         }
@@ -48,7 +48,7 @@ fn has_drive_prefix(s: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-fn read_limited<R: Read>(reader: R, total_read_bytes: &mut u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_limited<R: Read>(reader: R, total_read_bytes: &mut u64) -> io::Result<Vec<u8>> {
     let remaining = MAX_TOTAL_BYTES.saturating_sub(*total_read_bytes);
     if remaining == 0 {
         return Err(io::Error::new(
@@ -59,7 +59,7 @@ fn read_limited<R: Read>(reader: R, total_read_bytes: &mut u64) -> io::Result<Ve
 
     let limit = MAX_FILE_BYTES.min(remaining);
     let mut buf = Vec::new();
-    // 多读 1 字节检测超限; 即使超限或 CRC 失败也计入累计预算.
+    // 多读 1 字节检测超限，即使超限或 CRC 失败也计入累计预算。
     let res = reader.take(limit.saturating_add(1)).read_to_end(&mut buf);
     *total_read_bytes = total_read_bytes.saturating_add(buf.len() as u64);
     res?;
@@ -104,7 +104,7 @@ impl DirSkinSource {
                 }
 
                 let entry = entry?;
-                // 不跟随符号链接, 避免越出根目录.
+                // 不跟随符号链接，避免越出根目录。
                 let file_type = entry.file_type()?;
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                     continue;
@@ -145,16 +145,55 @@ impl SkinSource for DirSkinSource {
     }
 }
 
-pub struct ZipSkinSource<R = Vec<u8>> {
-    archive: ZipArchive<Cursor<R>>,
+/// 会话持有压缩数据，第一次需要皮肤时才解析中央目录。Bytes 与游标共享底层分配。
+pub struct SkinArchive {
+    bytes: bytes::Bytes,
+    source: Option<ZipSkinSource<Cursor<bytes::Bytes>>>,
+}
+
+impl SkinArchive {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            source: None,
+        }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn begin_load(&mut self) -> io::Result<&mut dyn SkinSource> {
+        if self.source.is_none() {
+            self.source = Some(ZipSkinSource::from_bytes(self.bytes.clone())?);
+        }
+        let source = self.source.as_mut().expect("压缩包已建立索引");
+        // 读取限额针对一次映射，切换模式或重新启用覆盖不沿用上次的消耗。
+        source.total_read_bytes = 0;
+        Ok(source)
+    }
+}
+
+pub struct ZipSkinSource<R = Cursor<Vec<u8>>> {
+    archive: ZipArchive<R>,
     index: HashMap<String, usize>,
     total_read_bytes: u64,
 }
 
-impl<R: AsRef<[u8]>> ZipSkinSource<R> {
+impl<R: AsRef<[u8]>> ZipSkinSource<Cursor<R>> {
     pub fn from_bytes(bytes: R) -> io::Result<Self> {
-        let mut archive = ZipArchive::new(Cursor::new(bytes))
+        Self::from_reader(Cursor::new(bytes))
+    }
+}
+
+impl<R: Read + Seek> ZipSkinSource<R> {
+    pub fn from_reader(reader: R) -> io::Result<Self> {
+        let archive = ZipArchive::new(reader)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        Self::from_archive(archive)
+    }
+
+    pub fn from_archive(archive: ZipArchive<R>) -> io::Result<Self> {
         if archive.len() > MAX_ENTRIES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -163,14 +202,12 @@ impl<R: AsRef<[u8]>> ZipSkinSource<R> {
         }
 
         let mut index = HashMap::new();
-        for idx in 0..archive.len() {
-            let entry = archive
-                .by_index_raw(idx)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-            if entry.is_dir() {
+        // 中央目录已在内存中，建立索引时无需逐个读取本地文件头。
+        for (idx, name) in archive.file_names().enumerate() {
+            if name.ends_with(['/', '\\']) {
                 continue;
             }
-            if let Some(key) = normalize_path(entry.name()) {
+            if let Some(key) = normalize_path(name) {
                 index.entry(key).or_insert(idx);
             }
         }
@@ -183,7 +220,7 @@ impl<R: AsRef<[u8]>> ZipSkinSource<R> {
     }
 }
 
-impl<R: AsRef<[u8]>> SkinSource for ZipSkinSource<R> {
+impl<R: Read + Seek> SkinSource for ZipSkinSource<R> {
     fn read(&mut self, path: &str) -> io::Result<Option<Vec<u8>>> {
         let Some(key) = normalize_path(path) else {
             return Ok(None);

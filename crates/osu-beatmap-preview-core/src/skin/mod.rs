@@ -1,4 +1,4 @@
-//! 皮肤贴图与动画的内存模型, 不涉及文件读取和图片解码.
+//! 皮肤贴图与动画的内存模型，不涉及文件读取和图片解码。
 
 mod assets;
 mod config;
@@ -6,28 +6,49 @@ mod config;
 pub use assets::*;
 pub use config::*;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::render::Img;
 
-/// 单张皮肤贴图, 保留原始像素; `@2x` 只影响逻辑尺寸.
+pub(crate) const STRIP_HEIGHT: u32 = 2048;
+type SpriteStrips = Arc<[OnceLock<Arc<Img>>]>;
+
+/// 素材的实际提供者，同一动画的所有帧来自同一层。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkinOrigin {
+    Beatmap,
+    User,
+    Classic,
+}
+
+/// 单张皮肤贴图，保留原始像素，`@2x` 只影响逻辑尺寸。
 #[derive(Debug, Clone)]
 pub struct SkinSprite {
     pub image: Arc<Img>,
+    pub origin: SkinOrigin,
     pub is_2x: bool,
     pub(crate) transparent: bool,
+    pub(crate) strips: Option<SpriteStrips>,
 }
 
 impl SkinSprite {
     pub fn new(image: Arc<Img>, is_2x: bool) -> Self {
-        // 全透明贴图仍替代默认素材, 但不需要注册纹理或提交命令.
+        // 全透明贴图仍替代默认素材，但不需要注册纹理或提交命令。
         let transparent = image
             .data
             .iter()
             .skip(3)
             .step_by(4)
             .all(|&alpha| alpha == 0);
+        // 超长 LN 贴图无法整张上传。各列及动画帧共享按需生成的分片，CPU 直接采样原图。
+        let strips = (image.h > 8192).then(|| {
+            (0..image.h.div_ceil(STRIP_HEIGHT))
+                .map(|_| OnceLock::new())
+                .collect()
+        });
         Self {
+            origin: SkinOrigin::User,
+            strips,
             image,
             is_2x,
             transparent,
@@ -40,7 +61,7 @@ impl SkinSprite {
     }
 }
 
-/// 动画到末帧后的处理方式.
+/// 动画到末帧后的处理方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkinAnimationMode {
     Loop,
@@ -48,7 +69,7 @@ pub enum SkinAnimationMode {
     Hide,
 }
 
-/// 非空皮肤动画帧序列.
+/// 非空皮肤动画帧序列。
 #[derive(Debug, Clone)]
 pub struct SkinAnimation {
     frames: Vec<SkinSprite>,
@@ -56,7 +77,7 @@ pub struct SkinAnimation {
 }
 
 impl SkinAnimation {
-    /// 创建动画; 帧序列不能为空, `fps` 只接受有限正值.
+    /// 创建动画，帧序列不能为空、`fps` 只接受有限正值。
     pub fn new(frames: Vec<SkinSprite>, fps: Option<f64>) -> Self {
         assert!(!frames.is_empty(), "SkinAnimation 至少需要一帧");
         Self {
@@ -73,7 +94,7 @@ impl SkinAnimation {
         &self.frames
     }
 
-    /// 按毫秒直接求帧; 负时间按首帧, 自身帧率无效时使用 `default_fps`, 仍无效则停在首帧.
+    /// 按毫秒直接求帧，负时间按首帧，自身帧率无效时使用 `default_fps`，仍无效则停在首帧。
     pub fn frame_at(
         &self,
         time_ms: f64,
