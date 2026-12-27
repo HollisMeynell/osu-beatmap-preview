@@ -10,11 +10,11 @@ use crate::{
         shared::mania::{
             activity::LaneActivity,
             animation::*,
-            config::load_mania_skin_config,
+            config::ManiaSkinConfig,
             layout::ManiaResolvedSkin,
             notes::NoteColors,
             scroll::*,
-            stage::{draw_barlines, draw_judgement_scene, draw_stage_background, StageFrame},
+            stage::{draw_judgement_scene, draw_stage_background, StageFrame},
             utils::{build_sv_changes, darken, format_sv_label, is_native_mania, lane_palette},
         },
         shared::replay::{
@@ -96,18 +96,14 @@ impl ReplayRenderPlan {
         format: OutputFormat,
         external_skin: Option<&Skin>,
     ) -> Result<Self> {
-        let skin = load_mania_skin_config(prepared.keys, format);
+        let skin = ManiaSkinConfig::for_beatmap(&prepared.beatmap, prepared.keys, format);
         let resolved_skin = external_skin.map(|ext| {
             ManiaResolvedSkin::resolve(ext, prepared.keys, &skin, format, dimensions, true)
         });
         let (layout, hit_position, combo_position, score_position) =
             if let Some(resolved) = &resolved_skin {
                 (
-                    AnimationLayout {
-                        column_left_offsets: resolved.layout.column_left_offsets.clone(),
-                        column_widths: resolved.layout.column_widths.clone(),
-                        ..resolved.layout
-                    },
+                    resolved.layout.clone(),
                     resolved.hit_position,
                     resolved.combo_position,
                     resolved.score_position,
@@ -128,6 +124,9 @@ impl ReplayRenderPlan {
                     layout.content.y += dy;
                     layout.image_width = width.into();
                     layout.image_height = height.into();
+                    if layout.stage_stride.is_some() {
+                        layout.arrange_dual_stages();
+                    }
                 }
                 (
                     layout,
@@ -145,8 +144,10 @@ impl ReplayRenderPlan {
                 layout.playfield_height as u32,
                 [0; 4],
             );
-            let mut track_layout = build_layout(&skin, format);
-            reserve_hud_space(&mut track_layout);
+            let track_layout = AnimationLayout {
+                playfield_top: 0,
+                ..layout.clone()
+            };
             draw_segment_background(&mut track, 0, &track_layout);
             track
         };
@@ -184,6 +185,11 @@ impl ReplayRenderPlan {
         );
         let center = layout.playfield_left + layout.segment_width / 2;
         let skin_y = |position: i64| {
+            let position = if resolved_skin.as_ref().is_some_and(|skin| skin.upside_down) {
+                480 - position
+            } else {
+                position
+            };
             layout.playfield_top
                 + scale_px(
                     position as f64 / 480.0 * MANIA_PLAYFIELD_HEIGHT,
@@ -191,16 +197,12 @@ impl ReplayRenderPlan {
                 )
         };
         let combo_center = [center, skin_y(combo_position)];
-        let judgement_center = [
-            center,
-            skin_y(score_position).max(
-                combo_center[1]
-                    + scale_px(
-                        (38.0 / 2.0 + super::feedback::MAX_HEIGHT / 2.0 + 12.0).max(53.0),
-                        layout.render_scale,
-                    ),
-            ),
-        ];
+        // 外部皮肤自行安排判定和连击的位置，只有内置字形需要最小间距。
+        let mut judgement_y = skin_y(score_position);
+        if resolved_skin.is_none() {
+            judgement_y = judgement_y.max(combo_center[1] + scale_px(53.0, layout.render_scale));
+        }
+        let judgement_center = [center, judgement_y];
         let mut hud = HudVisuals::new(
             &gameplay,
             font,
@@ -212,6 +214,10 @@ impl ReplayRenderPlan {
             ],
         );
         hud.combo_center = Some(combo_center);
+        if let Some(resolved) = &resolved_skin {
+            hud.combo_skin_scale = resolved.texture_scale;
+            hud.combo_break_color = resolved.combo_break_color;
+        }
         hud.hit_error_bottom = 8.0;
         let visibility =
             VisibilityTimeline::from_replay(&gameplay, &prepared.beatmap.break_periods);
@@ -278,6 +284,7 @@ impl ReplayRenderPlan {
             };
         let activity = resolved_skin.is_some().then(|| {
             let mut activity = LaneActivity::new(prepared.keys.max(1) as usize);
+            activity.record_releases(&gameplay.input.frames);
             for event in &gameplay.events {
                 if event.kind == EventKind::Judgement && event.result.is_hit() {
                     let lane = prepared.objects[event.object_id].lane as usize;
@@ -382,7 +389,6 @@ impl ReplayRenderPlan {
         let l = &resolved.layout;
         draw_stage_background(scene, skin, resolved);
         let pos = self.scroll.position_at(time as f64);
-        draw_barlines(scene, resolved, &self.barlines, pos, self.pixels_per_unit);
         let pressed_mask = self
             .gameplay
             .input_at(time as f64)
@@ -397,8 +403,16 @@ impl ReplayRenderPlan {
             time_ms: time as f64,
             hidden: hidden.as_ref(),
             activity: self.activity.as_ref(),
+            show_hit_flash: self.hit_effects.is_some(),
         };
-        let drawn_lighting = stage.draw(scene, Some(pressed_mask), |scene| {
+        stage.draw_underlay(
+            scene,
+            Some(pressed_mask),
+            &self.barlines,
+            pos,
+            self.pixels_per_unit,
+        );
+        stage.draw(scene, Some(pressed_mask), |scene| {
             for id in self.starts.partition_point(|&p| p < lo)..self.starts.len() {
                 if self.starts[id] > hi {
                     break;
@@ -445,11 +459,6 @@ impl ReplayRenderPlan {
                 }
             }
         });
-        if !drawn_lighting {
-            if let Some(effects) = &self.hit_effects {
-                effects.draw(scene, time as f64, l);
-            }
-        }
     }
 
     fn overlay_skinned(
@@ -471,39 +480,15 @@ impl ReplayRenderPlan {
                 },
             );
         }
-        if let Some(event) = self
-            .gameplay
-            .events_between(time as f64 - super::feedback::LIFETIME, time as f64)
-            .iter()
-            .rev()
-            .find(|e| {
-                e.kind == EventKind::Judgement
-                    && e.maximum == crate::gameplay::events::HitResult::Perfect
-            })
-        {
-            let age = time as f64 - event.time;
-            if !draw_judgement_scene(
-                scene,
-                skin,
-                resolved,
-                event.result,
-                self.judgement_center,
-                age,
-            ) {
-                super::feedback::draw(
-                    scene,
-                    event.result,
-                    self.judgement_center,
-                    l.render_scale,
-                    age,
-                );
+        self.draw_judgements(scene, time, Some((skin, resolved)));
+        if let Some(effects) = &self.hit_effects {
+            if !self.activity.as_ref().is_some_and(|activity| {
+                super::lighting::draw_hits(scene, skin, resolved, activity, time as f64)
+            }) {
+                effects.draw(scene, time as f64, l);
             }
         }
-        let holding = self.activity.as_ref().is_some_and(|activity| {
-            (0..activity.lane_count())
-                .any(|lane| activity.active_hold_elapsed(lane, time as f64).is_some())
-        });
-        hud::draw_with_combo_color(
+        hud::draw(
             scene,
             HudLayout {
                 width: l.image_width,
@@ -518,11 +503,6 @@ impl ReplayRenderPlan {
                 .last_end
                 .max(self.gameplay.settlement_time)
                 .ceil() as i64,
-            if holding {
-                resolved.hold_color
-            } else {
-                [255; 4]
-            },
         );
     }
 
@@ -610,6 +590,38 @@ impl ReplayRenderPlan {
             effects.draw(target, time as f64, l);
         }
     }
+    // 每个 Stage 有独立的判定容器，另一侧的判定不能抢占当前舞台的反馈。
+    fn draw_judgements(
+        &self,
+        target: &mut impl OverlayCanvas,
+        time: i64,
+        skin: Option<(&Skin, &ManiaResolvedSkin)>,
+    ) {
+        let l = &self.layout;
+        let events = self
+            .gameplay
+            .events_between(time as f64 - super::feedback::LIFETIME, time as f64);
+        let half = l.column_widths.len() / 2;
+        for (stage, (left, right)) in l.stage_bounds(l.playfield_left).enumerate() {
+            let Some(event) = events.iter().rev().find(|e| {
+                e.kind == EventKind::Judgement
+                    && e.maximum == crate::gameplay::events::HitResult::Perfect
+                    && (l.stage_stride.is_none()
+                        || self.prepared.objects[e.object_id].lane as usize / half == stage)
+            }) else {
+                continue;
+            };
+            let center = [(left + right) / 2, self.judgement_center[1]];
+            let age = time as f64 - event.time;
+            if let Some((skin, resolved)) = skin {
+                if draw_judgement_scene(target, skin, resolved, event.result, center, age) {
+                    continue;
+                }
+            }
+            super::feedback::draw(target, event.result, center, l.render_scale, age);
+        }
+    }
+
     fn overlay_to(&self, target: &mut impl OverlayCanvas, time: i64) {
         let l = &self.layout;
         if self.prepared.mods.settings.flashlight {
@@ -623,24 +635,7 @@ impl ReplayRenderPlan {
                 },
             );
         }
-        if let Some(event) = self
-            .gameplay
-            .events_between(time as f64 - super::feedback::LIFETIME, time as f64)
-            .iter()
-            .rev()
-            .find(|e| {
-                e.kind == EventKind::Judgement
-                    && e.maximum == crate::gameplay::events::HitResult::Perfect
-            })
-        {
-            super::feedback::draw(
-                target,
-                event.result,
-                self.judgement_center,
-                l.render_scale,
-                time as f64 - event.time,
-            );
-        }
+        self.draw_judgements(target, time, None);
         hud::draw(
             target,
             HudLayout {
@@ -1124,6 +1119,53 @@ mod tests {
                         .any(|x| overlay.get(x as u32, y as u32)[3] > 0))
                 );
             });
+        }
+    }
+
+    #[test]
+    fn held_note_keeps_combo_untinted_and_uses_legacy_judgement_frames_after_seek() {
+        use crate::skin::{ManiaKeySkinConfig, SkinAnimation, SkinSprite};
+        let (prepared, document) = fixture(
+            "64,192,1000,128,0,1800:0:0:0:0:",
+            &[(0, 0), (1000, 1), (1800, 0), (2000, 0)],
+        );
+        let gameplay = crate::gameplay::engine::compile_mania(&prepared, document).unwrap();
+        let mut skin = Skin::default();
+        let mut config = ManiaKeySkinConfig::new(4);
+        config.combo_position = Some(140.0);
+        config.score_position = Some(180.0);
+        config.colour_hold = Some([255, 180, 0, 255]);
+        skin.config.mania_keys.insert(4, config);
+        let sprite = || SkinSprite::new(Arc::new(Img::new(12, 10, [255; 4])), false);
+        let digit = sprite();
+        skin.common.combo_digits.digits[1] = Some(digit.clone());
+        let frames = [sprite(), sprite()];
+        skin.mania.hit_300g = Some(SkinAnimation::new(frames.to_vec(), Some(5.0)));
+        let skin = Arc::new(skin);
+        let plan = ReplayRenderPlan::new_with_skin(
+            Arc::new(prepared),
+            Arc::new(gameplay),
+            None,
+            None,
+            Some(&skin),
+        )
+        .unwrap();
+        let layout = &plan.layout;
+        for (time, index) in [(1060, 1), (1110, 0), (1060, 1)] {
+            let mut builder =
+                FrameSceneBuilder::new(layout.image_width as u32, layout.image_height as u32, time)
+                    .with_skin(Some(&skin));
+            plan.draw_scene_overlay(&mut builder, time);
+            let scene = builder.finish();
+            assert!(scene.commands.iter().any(|command| matches!(command,
+                DrawCommand::TransformedSprite{resource,color,size,..} if Arc::ptr_eq(&scene.resources[resource], &digit.image)
+                && *color == [255;4] && size[1] > 10.0 * layout.playfield_height as f32 / 768.0
+            )));
+            let expected_y = layout.playfield_top
+                + scale_px(180.0 / 480.0 * MANIA_PLAYFIELD_HEIGHT, layout.render_scale);
+            assert!(scene.commands.iter().any(|command| matches!(command,
+                DrawCommand::TransformedSprite{resource,position,..} if Arc::ptr_eq(&scene.resources[resource],&frames[index].image) && position[1] == expected_y as f32
+            )));
         }
     }
 }

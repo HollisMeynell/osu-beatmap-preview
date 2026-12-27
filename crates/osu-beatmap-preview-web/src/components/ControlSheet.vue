@@ -4,6 +4,7 @@
 // 手机上从底部弹出，桌面（lg）变成右下角浮层；四组内容分别是画面参数
 //（帧率/清晰度/倍速/背景暗化与其他显示开关）、声音（音乐音量与打击音）、
 // Mod 与运行日志。
+import LegacySkinButton from './LegacySkinButton.vue';
 import { computed, ref } from 'vue';
 import ChipGroup from './ChipGroup.vue';
 import RendererSettings from './RendererSettings.vue';
@@ -23,6 +24,8 @@ import {
   setDaValue,
   setFps,
   setHitsoundVolume,
+  setHitEffects,
+  setShowHitFlash,
   setResolution,
   setShowCatcher,
   setShowCursor,
@@ -80,7 +83,8 @@ function removeSkin() {
         <RendererSettings />
         <div class="grid grid-cols-[52px_minmax(0,1fr)] items-center gap-2">
           <span class="text-xs text-neutral-400">皮肤</span>
-          <div class="flex min-w-0 items-center gap-1.5">
+          <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+            <LegacySkinButton @error="skinError = $event" />
             <label class="shrink-0 cursor-pointer rounded-md border border-neutral-700 bg-neutral-900 px-2.5 py-1 text-xs text-neutral-300 transition hover:border-neutral-500">
               选择 .osk
               <input type="file" accept=".osk" class="sr-only" @change="onSkinChange($event)">
@@ -167,15 +171,21 @@ function removeSkin() {
             >
               帧率显示
             </button>
-            <button
-              v-if="state.modeKey === 'standard' && !state.replayActive"
-              type="button"
+            <template v-if="state.modeKey === 'standard' && !state.replayActive">
+              <button type="button" class="rounded-md border px-2.5 py-1 text-xs transition"
+                :class="chipClass(state.showCursor)" :aria-pressed="state.showCursor"
+                @click="setShowCursor(!state.showCursor)">光标</button>
+              <button type="button" class="rounded-md border px-2.5 py-1 text-xs transition"
+                :class="chipClass(state.hitLighting)" :aria-pressed="state.hitLighting"
+                @click="setHitEffects(!state.hitLighting, state.hitAnimations)">击打闪光</button>
+              <button type="button" class="rounded-md border px-2.5 py-1 text-xs transition"
+                :class="chipClass(state.hitAnimations)" :aria-pressed="state.hitAnimations"
+                @click="setHitEffects(state.hitLighting, !state.hitAnimations)">击打动画</button>
+            </template>
+            <button v-if="state.modeKey === 'mania' && !state.replayActive" type="button"
               class="rounded-md border px-2.5 py-1 text-xs transition"
-              :class="chipClass(state.showCursor)"
-              @click="setShowCursor(!state.showCursor)"
-            >
-              光标
-            </button>
+              :class="chipClass(state.showHitFlash)" :aria-pressed="state.showHitFlash"
+              @click="setShowHitFlash(!state.showHitFlash)">击打闪光</button>
             <button
               v-if="state.modeKey === 'catch' && !state.replayActive"
               type="button"

@@ -13,8 +13,10 @@ pub struct ReplayRenderPlan {
 
 /// 后端接收已解析的显示状态，不读取判定时间线或自行决定物件层序。
 pub(crate) trait ReplayDrawTarget {
+    fn canvas(&mut self) -> &mut impl crate::render::shared::draw::OverlayCanvas;
     fn smoke(&mut self, smoke: &super::ReplaySmoke);
     fn follow_points(&mut self);
+    fn lighting(&mut self, id: usize, center: (f64, f64), age: f64);
     fn circle(&mut self, id: usize, position: (f64, f64), state: HeadState);
     fn slider(&mut self, id: usize, head: Option<HeadState>, tracking: bool);
     fn spinner(&mut self, id: usize, rotation: Option<(f64, f64, f64)>);
@@ -84,7 +86,6 @@ impl ReplayFrame<'_> {
         } = *self;
         let failed = gameplay.failure_time.is_some_and(|end| time as f64 >= end);
         target.smoke(&self.plan.smoke);
-        target.follow_points();
         for id in self.plan.visibility.at(time) {
             let object = &context.hit_objects[id];
             let state = &gameplay.objects[id];
@@ -99,6 +100,16 @@ impl ReplayFrame<'_> {
                     )
                 });
                 target.spinner(id, rotation);
+            }
+        }
+        target.follow_points();
+        super::feedback::draw_underlay(target.canvas(), context, prepared, gameplay, time as f64);
+        super::feedback::draw_lighting(target, context, prepared, gameplay, time as f64);
+        for id in self.plan.visibility.at(time) {
+            let object = &context.hit_objects[id];
+            let state = &gameplay.objects[id];
+            if object.hit_type & 8 != 0 {
+                continue;
             } else if object.hit_type & 2 != 0 {
                 super::slider::data(context, prepared, id);
                 let head = (!failed).then(|| {

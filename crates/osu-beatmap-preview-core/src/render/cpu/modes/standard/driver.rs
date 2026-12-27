@@ -14,14 +14,26 @@ pub fn render_frame(
     cache.prepare_for_context(context);
     let mut frame = background_frame(context, background);
 
-    // 跟随点在游戏里位于物件层之下（`OsuPlayfield` 的 FollowPoints 早于
-    // HitObjectContainer），因此最先绘制，会被随后画出的物件覆盖。
+    for &index in visible_indexes {
+        let object = &context.hit_objects[index];
+        if object.hit_type & 8 != 0 {
+            draw_spinner(&mut frame, context, cache, object, snapshot_time);
+        }
+    }
     draw_follow_points(&mut frame, context, cache, snapshot_time);
+    crate::render::shared::standard::circle::draw_preview_lighting(
+        &mut frame,
+        context,
+        context.custom_skin.as_deref(),
+        visible_indexes,
+        snapshot_time,
+        |id| super::slider::get_slider_render_data(cache, context, id),
+    );
 
     for &index in visible_indexes {
         let hit_object = &context.hit_objects[index];
         if hit_object.hit_type & 8 != 0 {
-            draw_spinner(&mut frame, context, cache, hit_object, snapshot_time);
+            continue;
         } else if hit_object.hit_type & 2 != 0 {
             draw_slider(&mut frame, context, cache, index, snapshot_time);
         } else {
@@ -63,30 +75,25 @@ pub fn render_frame(
     if context.show_cursor {
         if let Some(cache) = &context.autoplay {
             let cursor = cache.get(context);
-            cursor.visit_trail(
+            let mut canvas = crate::render::shared::draw::SkinnedImg::new(
+                &mut frame,
+                context.custom_skin.as_ref(),
                 snapshot_time,
-                context.cursor_scale(),
-                |from, to, width, alpha| {
-                    frame.draw_line(
-                        from[0],
-                        from[1],
-                        to[0],
-                        to[1],
-                        width,
-                        [255, 255, 255, alpha],
+            );
+            cursor.draw(
+                &mut canvas,
+                snapshot_time as f64,
+                context,
+                cursor.position_at(snapshot_time),
+                |_, _| true,
+                |canvas, sprite, x, y| {
+                    canvas.image.alpha_composite(
+                        sprite,
+                        py_round(x - sprite.w as f64 / 2.0),
+                        py_round(y - sprite.h as f64 / 2.0),
                     );
                 },
             );
-            if let (Some(position), Some(sprite)) = (
-                cursor.position_at(snapshot_time),
-                cursor.sprite_at(snapshot_time),
-            ) {
-                frame.alpha_composite(
-                    sprite,
-                    py_round(position[0] - sprite.w as f64 / 2.0),
-                    py_round(position[1] - sprite.h as f64 / 2.0),
-                );
-            }
         }
     }
 
