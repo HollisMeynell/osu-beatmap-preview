@@ -44,12 +44,27 @@ struct CpuReplayTarget<'a> {
 }
 
 impl ReplayDrawTarget for CpuReplayTarget<'_> {
+    fn canvas(&mut self) -> &mut impl crate::render::shared::draw::OverlayCanvas {
+        self.image
+    }
+
     fn smoke(&mut self, smoke: &crate::render::shared::standard::replay::ReplaySmoke) {
         smoke.draw(self.image, self.context, self.time as f64);
     }
 
     fn follow_points(&mut self) {
         frame::draw_follow_points(self.image, self.context, self.cache, self.time);
+    }
+
+    fn lighting(&mut self, id: usize, center: (f64, f64), age: f64) {
+        crate::render::shared::standard::circle::draw_lighting(
+            self.image,
+            self.context,
+            self.context.custom_skin.as_deref(),
+            id,
+            center,
+            age,
+        );
     }
 
     fn circle(&mut self, id: usize, position: (f64, f64), state: HeadState) {

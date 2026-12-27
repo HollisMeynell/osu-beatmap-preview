@@ -28,9 +28,37 @@ pub(crate) fn map_skin(
                 loader,
                 &skin.config,
                 target.has_spinner || usage == SkinUsage::Full,
-            )
+            );
+            if usage.feedback() {
+                skin.standard.tick_miss = loader.animation("slidertickmiss");
+                skin.standard.end_miss = loader.animation("sliderendmiss");
+                skin.standard.particle_50 = loader.sprite("particle50");
+                skin.standard.particle_100 = loader.sprite("particle100");
+                skin.standard.particle_300 = loader.sprite("particle300");
+            }
+            if !usage.feedback()
+                && (skin.standard.spinner_background.is_some()
+                    || skin.standard.spinner_top.is_some())
+            {
+                skin.common.score_digits.digits =
+                    load_digits(loader, &skin.config.fonts.score_prefix, "score");
+            }
         }
-        GameMode::Taiko => skin.taiko = map_taiko(loader, &skin.common, usage),
+        GameMode::Taiko => {
+            skin.taiko = map_taiko(loader, &skin.common, usage);
+            if target.has_spinner || usage == SkinUsage::Full {
+                skin.taiko.spinner_circle = loader.sprite("spinner-circle");
+                skin.taiko.spinner_warning = loader.sprite("spinner-warning");
+                if usage != SkinUsage::Chart && skin.taiko.spinner_circle.is_some() {
+                    skin.taiko.spinner_approach_circle = loader.sprite("spinner-approachcircle");
+                    skin.taiko.spinner_osu = loader.sprite("spinner-osu");
+                    if !usage.feedback() {
+                        skin.common.score_digits.digits =
+                            load_digits(loader, &skin.config.fonts.score_prefix, "score");
+                    }
+                }
+            }
+        }
         GameMode::Catch => skin.catch = map_catch(loader, usage),
         GameMode::Mania => {
             skin.mania = mania::map_mania(loader, &skin.config, &skin.common, target, usage)
@@ -49,8 +77,16 @@ fn map_common(
     let mut common = CommonSkinAssets::default();
     if usage == SkinUsage::Full || (mode == GameMode::Standard && usage.player()) {
         common.cursor = loader.sprite("cursor");
-        common.cursor_middle = loader.sprite("cursormiddle");
+        // 中层必须来自主光标所在的皮肤，透明占位也会启用连续拖影。拖影贴图独立回退。
+        common.cursor_middle = common
+            .cursor
+            .as_ref()
+            .and_then(|cursor| loader.sprite_from(cursor.origin, "cursormiddle"));
         common.cursor_trail = loader.sprite("cursortrail");
+        common.cursor_particles = loader.sprite("star2");
+    }
+    if usage == SkinUsage::Full || (mode == GameMode::Standard && usage == SkinUsage::Replay) {
+        common.cursor_smoke = loader.sprite("cursor-smoke");
     }
     if usage.feedback() {
         let fonts = &config.fonts;
@@ -58,24 +94,36 @@ fn map_common(
         common.combo_digits = if fonts.combo_prefix == fonts.score_prefix {
             common.score_digits.clone()
         } else {
-            load_digit_sprites(loader, &fonts.combo_prefix)
+            let mut combo = load_digit_sprites(loader, &fonts.combo_prefix);
+            // 部分皮肤只为连击提供数字，缺少 x 时保留自定义数字和字距。
+            if combo.x.is_none() {
+                combo.x = common.score_digits.x.clone();
+            }
+            combo
         };
-        common.scorebar_bg = loader.sprite("scorebar-bg");
+        common.scorebar_bg = loader.sprite("scorebar-bg").map(trim_scorebar_background);
         common.scorebar_colour = loader.animation("scorebar-colour");
         common.scorebar_ki = loader.sprite("scorebar-ki");
         common.scorebar_kidanger = loader.sprite("scorebar-kidanger");
         common.scorebar_kidanger2 = loader.sprite("scorebar-kidanger2");
         common.scorebar_marker = loader.sprite("scorebar-marker");
-        common.hit_0 = loader.animation("hit0");
-        common.hit_50 = loader.animation("hit50");
-        common.hit_100 = loader.animation("hit100");
-        common.hit_300 = loader.animation("hit300");
-        if mode == GameMode::Mania || usage == SkinUsage::Full {
-            common.hit_300g = loader.animation("hit300g");
+        for rank in ["XH", "X", "SH", "S", "A", "B", "C", "D", "F"] {
+            if let Some(sprite) =
+                loader.sprite(&format!("ranking-{}-small", rank.to_ascii_lowercase()))
+            {
+                common.ranks.insert(rank, sprite);
+            }
+        }
+        // 专用判定存在时不解码整组通用动画。Catch 使用漏果下落和接盘状态反馈。
+        if mode == GameMode::Standard || usage == SkinUsage::Full {
+            common.hit_0 = loader.animation("hit0");
+            common.hit_50 = loader.animation("hit50");
+            common.hit_100 = loader.animation("hit100");
+            common.hit_300 = loader.animation("hit300");
         }
     }
     if usage == SkinUsage::Full {
-        common.cursor_smoke = loader.sprite("cursor-smoke");
+        common.hit_300g = loader.animation("hit300g");
         common.hit_100k = loader.animation("hit100k");
         common.hit_300k = loader.animation("hit300k");
         common.count_ready = loader.sprite("ready");
@@ -89,6 +137,26 @@ fn map_common(
         common.play_warning_arrow = loader.sprite("play-warningarrow");
     }
     common
+}
+
+/// 血条背景以左上角为原点。只去掉右侧和下方连续透明区，留一像素供双线性采样。
+/// 避免每帧在全屏画布上采样仅左上角有装饰的背景，带边框的皮肤则保持原样。
+fn trim_scorebar_background(sprite: SkinSprite) -> SkinSprite {
+    let image = &sprite.image;
+    let Some((_, _, right, bottom)) = image.alpha_bbox() else {
+        return sprite;
+    };
+    let width = (right + 1).min(image.w);
+    let height = (bottom + 1).min(image.h);
+    if width == image.w && height == image.h {
+        return sprite;
+    }
+    let mut cropped = SkinSprite::new(
+        std::sync::Arc::new(image.crop(0, 0, width, height)),
+        sprite.is_2x,
+    );
+    cropped.origin = sprite.origin;
+    cropped
 }
 
 fn map_standard(
@@ -129,7 +197,9 @@ fn map_standard(
         slider_follow_circle: loader.animation("sliderfollowcircle"),
         reverse_arrow: loader.sprite("reversearrow"),
         slider_score_point: loader.sprite("sliderscorepoint"),
-        follow_point: loader.animation("followpoint"),
+        follow_point: loader
+            .animation("followpoint")
+            .map(|anim| limit_follow_point(anim, config.general.animation_framerate)),
         hit_circle,
         hit_circle_overlay,
         ..Default::default()
@@ -152,6 +222,38 @@ fn map_standard(
     assets
 }
 
+// lazer 在旋转前按逻辑尺寸居中裁剪每一帧，屏幕轴对齐的裁剪框无法随图像转动。
+fn limit_follow_point(animation: SkinAnimation, fps: Option<f64>) -> SkinAnimation {
+    if animation.frames().iter().all(|frame| {
+        let [w, h] = frame.logical_size();
+        w <= 128.0 && h <= 64.0
+    }) {
+        return animation;
+    }
+    let frames = animation
+        .frames()
+        .iter()
+        .map(|frame| {
+            let image = &frame.image;
+            let limit = if frame.is_2x { 256 } else { 128 };
+            let w = image.w.min(limit);
+            let h = image.h.min(limit / 2);
+            if w == image.w && h == image.h {
+                return frame.clone();
+            }
+            let x = (image.w - w) / 2;
+            let y = (image.h - h) / 2;
+            let mut sprite = SkinSprite::new(
+                std::sync::Arc::new(image.crop(x, y, x + w, y + h)),
+                frame.is_2x,
+            );
+            sprite.origin = frame.origin;
+            sprite
+        })
+        .collect();
+    SkinAnimation::new(frames, fps)
+}
+
 fn map_taiko(
     loader: &mut Loader<'_>,
     common: &CommonSkinAssets,
@@ -168,13 +270,12 @@ fn map_taiko(
             .or_else(|| hit_circle_overlay.clone()),
         roll_middle: loader.sprite_with_default(Some("taiko-roll-middle"), "taikorollmiddle"),
         roll_end: loader.sprite_with_default(Some("taiko-roll-end"), "taikorollend"),
-        spinner_circle: loader.sprite("spinner-circle"),
-        spinner_warning: loader.sprite("spinner-warning"),
         hit_circle,
         hit_circle_overlay,
         ..Default::default()
     };
     if usage != SkinUsage::Chart {
+        taiko.bar_line = loader.sprite("taiko-barline");
         taiko.bar_left = loader.sprite("taiko-bar-left");
         taiko.bar_right = loader.sprite("taiko-bar-right");
         taiko.bar_right_glow = loader.sprite("taiko-bar-right-glow");
@@ -184,26 +285,26 @@ fn map_taiko(
         taiko.hit_target = loader.sprite("approachcircle");
     }
     if usage == SkinUsage::Full {
-        taiko.slider = loader.sprite("taikoslider");
-        taiko.slider_fail = loader.sprite("taikoslider-fail");
+        taiko.slider = loader.sprite_with_default(Some("taiko-slider"), "taikoslider");
+        taiko.slider_fail =
+            loader.sprite_with_default(Some("taiko-slider-fail"), "taikoslider-fail");
     }
     if usage.feedback() {
         let hit_100 = loader
             .animation("taiko-hit100")
-            .or_else(|| common.hit_100.clone());
+            .or_else(|| common.hit_100.clone())
+            .or_else(|| loader.animation("hit100"));
         let hit_300 = loader
             .animation("taiko-hit300")
-            .or_else(|| common.hit_300.clone());
+            .or_else(|| common.hit_300.clone())
+            .or_else(|| loader.animation("hit300"));
 
         taiko.hit_0 = loader
             .animation("taiko-hit0")
-            .or_else(|| common.hit_0.clone());
-        taiko.hit_100k = loader
-            .animation("taiko-hit100k")
-            .or_else(|| hit_100.clone());
-        taiko.hit_300k = loader
-            .animation("taiko-hit300k")
-            .or_else(|| hit_300.clone());
+            .or_else(|| common.hit_0.clone())
+            .or_else(|| loader.animation("hit0"));
+        taiko.hit_100k = loader.animation("taiko-hit100k");
+        taiko.hit_300k = loader.animation("taiko-hit300k");
         taiko.hit_100 = hit_100;
         taiko.hit_300 = hit_300;
     }
@@ -228,6 +329,10 @@ fn map_catch(loader: &mut Loader<'_>, usage: SkinUsage) -> CatchSkinAssets {
         ..Default::default()
     };
     if usage.player() {
+        if usage.feedback() {
+            catch.explosion_1 = loader.sprite_from(SkinOrigin::Classic, "scoreboard-explosion-1");
+            catch.explosion_2 = loader.sprite_from(SkinOrigin::Classic, "scoreboard-explosion-2");
+        }
         let catcher_idle = loader.animation("fruit-catcher-idle");
         catch.catcher_fail = loader
             .animation("fruit-catcher-fail")

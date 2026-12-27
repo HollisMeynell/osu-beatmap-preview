@@ -202,12 +202,19 @@ pub struct RenderContext {
     /// 外部加载的 osu! 皮肤，为 None 时保持默认程序化渲染。
     pub custom_skin: Option<Arc<crate::skin::Skin>>,
     pub show_cursor: bool,
-    cursor_scale: f64,
+    pub(super) cursor_particles: Option<super::autoplay::particles::Sources>,
 }
 
 impl RenderContext {
     pub(crate) fn cursor_scale(&self) -> f64 {
-        self.frame_layout.scale * self.cursor_scale
+        let mut scale = self.frame_layout.scale * self.style.cursor_scale;
+        if self.style.auto_cursor_size {
+            // lazer 的光标使用 Mod 生效后的 CS，但不包含旧版判定半径的舍入补偿。
+            let cs_scale = self.settings.object_scale as f32
+                / super::constants::BROKEN_GAMEFIELD_ROUNDING_ALLOWANCE as f32;
+            scale *= f64::from(1.8 * cs_scale);
+        }
+        scale
     }
 
     pub fn slider_body_widths(&self, legacy: bool) -> (f64, f64) {
@@ -527,6 +534,9 @@ fn build_context(
         style,
         spinner_od,
         spinner_rate: mods.map_or(1.0, |mods| mods.speed_multiplier),
+        cursor_particles: style
+            .show_cursor
+            .then(|| super::autoplay::particles::Sources::new(beatmap, &hit_objects)),
         hit_objects,
         combo_info,
         follow_points,
@@ -563,7 +573,6 @@ fn build_context(
             .then(super::autoplay::AutoplayCache::new),
         custom_skin: None,
         show_cursor: style.show_cursor,
-        cursor_scale: style.cursor_scale,
     }
 }
 
@@ -609,6 +618,9 @@ pub fn build_replay_context(
         false,
     );
     // 几何已翻转和堆叠，渲染只应用难度与可见性，禁止再次变换物件或光标。
+    context.cursor_particles.get_or_insert_with(|| {
+        super::autoplay::particles::Sources::new(beatmap, &context.hit_objects)
+    });
     context.autoplay = None;
     context.flashlight = None;
     context.show_cursor = false;
@@ -763,7 +775,7 @@ pub struct VisibleIndexCache {
 
 impl VisibleIndexCache {
     pub fn new(hit_objects: &[StandardHitObject], settings: &RenderSettings) -> Self {
-        Self::build(hit_objects, settings, |slider| {
+        Self::build(hit_objects, settings, settings.hit_lighting, |slider| {
             settings.max_head_lifetime(slider)
         })
     }
@@ -773,7 +785,8 @@ impl VisibleIndexCache {
         settings: &RenderSettings,
         skin: Option<&crate::skin::Skin>,
     ) -> Self {
-        Self::build(hit_objects, settings, |slider| {
+        let lighting = settings.hit_lighting && skin.is_some_and(|s| s.standard.lighting.is_some());
+        Self::build(hit_objects, settings, lighting, |slider| {
             settings.head_lifetime(slider, skin)
         })
     }
@@ -781,10 +794,16 @@ impl VisibleIndexCache {
     fn build(
         hit_objects: &[StandardHitObject],
         settings: &RenderSettings,
+        lighting: bool,
         lifetime: impl Fn(bool) -> i64,
     ) -> Self {
         let circle = lifetime(false);
         let slider = lifetime(true);
+        let tail_duration = if lighting {
+            crate::render::shared::standard::circle::LIGHTING_MS
+        } else {
+            0
+        };
         Self {
             visibility: crate::render::shared::standard::visibility::ObjectVisibility::new(
                 hit_objects.iter().enumerate().map(|(id, object)| {
@@ -797,7 +816,8 @@ impl VisibleIndexCache {
                             } else {
                                 circle
                             },
-                        ),
+                        )
+                        .max(object.end_time.saturating_add(tail_duration)),
                         id,
                     )
                 }),
