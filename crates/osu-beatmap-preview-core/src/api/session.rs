@@ -810,7 +810,7 @@ impl RealtimeSession {
             return Err(PreviewError::new("回放不支持切换普通预览的显示效果"));
         }
         let style = &self.options.core_config.render.standard.mp4.style;
-        self.update_standard_display(style.SHOW_CURSOR, lighting, animations)
+        self.update_standard_display(style.SHOW_CURSOR, lighting, animations, false)
     }
 
     /// 仅重建 Standard 的光标显示配置与帧源，保持播放时钟和音频不变。
@@ -820,7 +820,20 @@ impl RealtimeSession {
             return Err(PreviewError::new("OSR 回放光标由回放数据控制"));
         }
         let style = &self.options.core_config.render.standard.mp4.style;
-        self.update_standard_display(enabled, style.HIT_LIGHTING, style.HIT_ANIMATIONS)
+        self.update_standard_display(enabled, style.HIT_LIGHTING, style.HIT_ANIMATIONS, false)
+    }
+
+    /// 更换轨迹生成器时即使光标已显示也需要重建帧源.
+    pub fn refresh_standard_cursor(&mut self) -> Result<()> {
+        #[cfg(feature = "replay")]
+        if self.osr.is_some() {
+            return Err(PreviewError::new("OSR 回放光标由回放数据控制"));
+        }
+        if self.mode_as_i32() != 0 || !self.mods().is_empty() {
+            return Err(PreviewError::new("轨迹对比仅支持 Standard NoMod"));
+        }
+        let style = &self.options.core_config.render.standard.mp4.style;
+        self.update_standard_display(true, style.HIT_LIGHTING, style.HIT_ANIMATIONS, true)
     }
 
     fn update_standard_display(
@@ -828,9 +841,10 @@ impl RealtimeSession {
         cursor: bool,
         lighting: bool,
         animations: bool,
+        force: bool,
     ) -> Result<()> {
         let style = &self.options.core_config.render.standard.mp4.style;
-        if (style.SHOW_CURSOR, style.HIT_LIGHTING, style.HIT_ANIMATIONS)
+        if !force && (style.SHOW_CURSOR, style.HIT_LIGHTING, style.HIT_ANIMATIONS)
             == (cursor, lighting, animations)
         {
             return Ok(());

@@ -14,6 +14,7 @@ import {
   commitDa,
   daVisible,
   FPS_CHOICES,
+  importTrajectory,
   modTokens,
   RESOLUTIONS,
   selectSkinFile,
@@ -21,6 +22,7 @@ import {
   setBackgroundVideo,
   setBeatmapHitsound,
   setBeatmapSkinOverride,
+  setCursorStrategy,
   setDaValue,
   setFps,
   setHitsoundVolume,
@@ -175,6 +177,20 @@ function removeSkin() {
               <button type="button" class="rounded-md border px-2.5 py-1 text-xs transition"
                 :class="chipClass(state.showCursor)" :aria-pressed="state.showCursor"
                 @click="setShowCursor(!state.showCursor)">光标</button>
+              <template v-if="!state.mods.length">
+                <label class="cursor-pointer rounded-md border px-2.5 py-1 text-xs" :class="chipClass(false)">
+                  导入轨迹 JSON
+                  <input class="sr-only" type="file" accept=".json,application/json" @change="importTrajectory($event.target)" />
+                </label>
+                <template v-if="state.trajectoryName">
+                  <button v-for="name in ['default', 'human', 'neural']" :key="name" type="button"
+                    class="rounded-md border px-2.5 py-1 text-xs transition"
+                    :class="chipClass(state.cursorStrategy === name)" :aria-pressed="state.cursorStrategy === name"
+                    @click="setCursorStrategy(name)">{{ name }}</button>
+                  <span class="w-full truncate text-xs">{{ state.trajectoryName }}</span>
+                </template>
+                <span v-if="state.trajectoryError" class="w-full text-xs text-red-400" role="alert">{{ state.trajectoryError }}</span>
+              </template>
               <button type="button" class="rounded-md border px-2.5 py-1 text-xs transition"
                 :class="chipClass(state.hitLighting)" :aria-pressed="state.hitLighting"
                 @click="setHitEffects(!state.hitLighting, state.hitAnimations)">击打闪光</button>

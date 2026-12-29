@@ -172,6 +172,7 @@ pub struct Skin {
 
 pub struct RenderContext {
     pub hit_objects: Vec<StandardHitObject>,
+    pub break_periods: Vec<BreakPeriod>,
     pub combo_info: Vec<ComboInfo>,
     /// 整个谱面展开后的跟随点（世界坐标），见
     /// [`super::follow_points::build_follow_points`]。
@@ -538,6 +539,7 @@ fn build_context(
             .show_cursor
             .then(|| super::autoplay::particles::Sources::new(beatmap, &hit_objects)),
         hit_objects,
+        break_periods: beatmap.break_periods.clone(),
         combo_info,
         follow_points,
         skin,

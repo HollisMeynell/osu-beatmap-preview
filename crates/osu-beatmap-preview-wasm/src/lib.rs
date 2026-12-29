@@ -14,6 +14,8 @@
 use wasm_bindgen::{prelude::*, JsCast};
 
 pub mod archive;
+#[cfg(target_arch = "wasm32")]
+mod cursor;
 pub mod decode;
 #[cfg(target_arch = "wasm32")]
 mod gpu;
@@ -66,6 +68,7 @@ const VIDEO_TEXTURE_SLOT: u32 = 0;
 #[wasm_bindgen]
 pub struct WebGpuSession {
     inner: RealtimeSession,
+    cursor: cursor::Strategy,
     gpu: WebRenderer,
     /// 保留原始谱面，后台媒体包按同一难度绑定，资源更新不替换谱面。
     beatmap_bytes: Vec<u8>,
@@ -251,6 +254,7 @@ impl WebGpuSession {
         }
         Ok(Self {
             inner: session,
+            cursor: cursor::Strategy::default(),
             gpu,
             beatmap_bytes: content.beatmap,
             skins,
@@ -484,8 +488,8 @@ impl WebGpuSession {
         lighting: bool,
         animations: bool,
     ) -> Result<(), JsValue> {
-        self.inner
-            .set_standard_hit_effects(lighting, animations)
+        self.cursor
+            .run(|| self.inner.set_standard_hit_effects(lighting, animations))
             .map_err(js_error)
     }
 
@@ -497,7 +501,15 @@ impl WebGpuSession {
     /// 切换普通 Standard 预览的自动光标。
     #[wasm_bindgen(js_name = setShowCursor)]
     pub fn set_show_cursor(&mut self, enabled: bool) -> Result<(), JsValue> {
-        self.inner.set_show_cursor(enabled).map_err(js_error)
+        self.cursor.run(|| self.inner.set_show_cursor(enabled)).map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = setCursorStrategy)]
+    pub fn set_cursor_strategy(&mut self, name: &str, segments: JsValue) -> Result<(), JsValue> {
+        let cursor = cursor::Strategy::parse(name, segments)?;
+        cursor.run(|| self.inner.refresh_standard_cursor()).map_err(js_error)?;
+        self.cursor = cursor;
+        Ok(())
     }
 
     /// 切换普通 Catch 预览的自动接盘。
@@ -514,6 +526,7 @@ impl WebGpuSession {
             .map_err(|error| JsValue::from_str(&format!("mod 参数无效：{error}")))?;
         let prev_skin_key = SkinTarget::new(self.inner.mode(), self.inner.beatmap());
         self.inner.set_mods(values, wall_ms()).map_err(js_error)?;
+        self.cursor = cursor::Strategy::default();
         let Self {
             inner,
             custom_samples,

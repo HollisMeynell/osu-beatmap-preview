@@ -4,6 +4,7 @@ mod legacy;
 pub(super) mod particles;
 mod trail;
 
+use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 
 use crate::domain::shared::slider_path::path_position_at;
@@ -13,6 +14,34 @@ use crate::storyboard::eval::apply_easing_f64;
 
 use super::context::{stacked_position, to_frame_point, RenderCache, RenderContext};
 use super::slider::get_slider_render_data;
+
+/// 按谱面绝对毫秒升序排列, 同一时刻按输入顺序处理按键变化.
+#[derive(Clone, Copy, Debug)]
+pub struct CursorInputFrame {
+    pub time_ms: f64,
+    /// 已应用 Mod 和 stacking 的场地坐标.
+    pub position: [f64; 2],
+    /// 低两位分别表示左右键的按住状态.
+    pub actions: u32,
+}
+
+pub type CursorGenerator = fn(&RenderContext) -> Vec<CursorInputFrame>;
+
+thread_local! {
+    static GENERATOR: Cell<Option<CursorGenerator>> = const { Cell::new(None) };
+}
+
+/// 仅影响当前线程在同步构建帧源期间初始化的自动光标.
+pub fn with_cursor_generator<T>(generator: CursorGenerator, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<CursorGenerator>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GENERATOR.set(self.0);
+        }
+    }
+    let _restore = Restore(GENERATOR.replace(Some(generator)));
+    run()
+}
 
 #[derive(Clone, Copy)]
 struct Frame {
@@ -66,20 +95,28 @@ impl AutoplayCursor {
         input: &crate::replay::ReplayTimeline,
         failure: Option<f64>,
     ) -> Self {
-        let frames: Vec<_> = input
-            .frames
-            .iter()
+        let frames = input.frames.iter().map(|frame| CursorInputFrame {
+            time_ms: frame.time_ms as f64,
+            position: frame.cursor.map(f64::from),
+            actions: crate::replay::timeline::standard_actions(frame.keys),
+        });
+        Self::from_input_frames(context, frames, failure)
+    }
+
+    fn from_input_frames(
+        context: &RenderContext,
+        input: impl IntoIterator<Item = CursorInputFrame>,
+        failure: Option<f64>,
+    ) -> Self {
+        let frames = input
+            .into_iter()
             .map(|frame| {
-                let point = to_frame_point(
-                    frame.cursor[0] as f64,
-                    frame.cursor[1] as f64,
-                    &context.frame_layout,
-                );
-                let actions = crate::replay::timeline::standard_actions(frame.keys);
+                let [x, y] = frame.position;
+                let point = to_frame_point(x, y, &context.frame_layout);
                 Frame {
-                    time: frame.time_ms as f64,
+                    time: frame.time_ms,
                     position: [point.0, point.1],
-                    actions,
+                    actions: frame.actions,
                     key_up: false,
                 }
             })
@@ -112,6 +149,9 @@ impl AutoplayCursor {
     }
 
     fn new(context: &RenderContext) -> Self {
+        if let Some(generate) = GENERATOR.get() {
+            return Self::from_input_frames(context, generate(context), None);
+        }
         let scale = context.frame_layout.scale;
         let mut cursor = Self {
             frames: Vec::new(),

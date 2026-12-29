@@ -201,6 +201,9 @@ export const state = reactive({
   showFps: true,
   /** 普通 Standard 预览是否显示自动光标，默认关闭。 */
   showCursor: false,
+  cursorStrategy: 'default',
+  trajectoryName: '',
+  trajectoryError: '',
   hitLighting: false,
   hitAnimations: false,
   showHitFlash: true,
@@ -313,6 +316,7 @@ export const daVisible = computed(() => modTokens.value.includes('DA') && state.
 
 // 非响应式的内部状态：这些值每帧都会变，放进 reactive 只会带来无意义的依赖追踪。
 let session = null;
+let trajectory = null;
 let canvasEl = null;
 let viewportEl = null;
 let viewportObserver = null;
@@ -772,6 +776,10 @@ function teardownSession() {
   session?.free?.();
   releaseCanvas(canvasEl, state.activeBackend);
   session = null;
+  trajectory = null;
+  state.cursorStrategy = 'default';
+  state.trajectoryName = '';
+  state.trajectoryError = '';
   state.activeBackend = '';
   state.rendererSwitching = false;
   state.rendererError = '';
@@ -1632,6 +1640,39 @@ export function setShowCursor(value) {
   }
 }
 
+export async function importTrajectory(input) {
+  const file = input.files[0];
+  input.value = '';
+  if (!file || !session) return;
+  const current = session;
+  try {
+    const data = JSON.parse(await file.text());
+    if (current !== session) return;
+    if (!Array.isArray(data?.segments)) throw new Error('轨迹缺少 segments 数组');
+    if (setCursorStrategy('neural', data.segments)) {
+      trajectory = data.segments;
+      state.trajectoryName = file.name;
+    }
+  } catch (error) {
+    if (current === session) state.trajectoryError = errorText(error);
+  }
+}
+
+export function setCursorStrategy(name, segments = trajectory) {
+  if (!session || state.mods.length || state.replayActive || state.modeKey !== 'standard') return false;
+  try {
+    session.setCursorStrategy(name, name === 'neural' ? segments : null);
+    state.cursorStrategy = name;
+    state.showCursor = true;
+    state.trajectoryError = '';
+    render();
+    return true;
+  } catch (error) {
+    state.trajectoryError = errorText(error);
+    return false;
+  }
+}
+
 export function setHitEffects(lighting, animations) {
   if (state.modeKey !== 'standard' || state.replayActive) return;
   try {
@@ -1824,6 +1865,7 @@ function applyMods() {
   try {
     // 转谱会改变时间轴、总倍速与所需样本，样本由 WASM 内部按新谱面重新装载。
     session.set_mods(submitted);
+    state.cursorStrategy = 'default';
     appliedMods = requested;
     applySessionMetrics();
     state.position = Math.min(state.position, state.duration);

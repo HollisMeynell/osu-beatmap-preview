@@ -49,6 +49,10 @@ node backend/server.js
 
 音乐音量默认 50%，打击音默认开启、音量 100%，背景默认暗化 70%；背景视频、故事板、谱面打击音和帧率显示在页面中默认开启。普通预览的「画面 → 其他」可分别切换 Standard 的光标、击打闪光和击打动画，以及 Catch 的自动接盘，均默认关闭。Mania 的击打闪光默认开启，可在同一位置关闭。普通谱面预览的 Mod 选项采用 [CLI 文档](../osu-beatmap-preview-cli/README.md#mod-支持)中 PNG 与 GIF/MP4 的累积支持范围。
 
+Standard NoMod 谱面预览下, 在播放设置的 "画面 > 其他" 选择 "导入轨迹 JSON". 请使用同一难度的预测文件, 播放器不校验谱面身份. 导入后自动显示光标, 可在原播放位置切换 default, human 和 neural. neural 沿用 human 的按键和未预测区间. 切换 Mod 会恢复 default.
+
+JSON 顶层 `segments` 数组的每项为 `[start_ms, end_ms, points]`, 按谱面绝对毫秒升序排列且不重叠. `points` 包含首尾在内的 16 个等时间距 `[x,y]` 场地坐标, 已应用 stacking, 点间线性插值.
+
 ## 回放预览
 
 切换到「回放预览」后，选择以下一种来源：
